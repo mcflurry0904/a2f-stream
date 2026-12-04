@@ -85,7 +85,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        description="Audio2Face blendshape streaming service (phase 4)",
+        description="Audio2Face blendshape streaming service (phase 5)",
         lifespan=lifespan,
     )
     channels = InMemoryChannelRegistry(settings)

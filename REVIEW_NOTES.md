@@ -158,20 +158,8 @@
 
 ## 4. `TODO(VERIFY_ON_CLOUD)` 索引
 
-**当前代码中 `TODO(VERIFY_ON_CLOUD)` 数量：0**（阶段 1 不包含任何真实 SDK 绑定）。
-
-阶段 2/5 落地时必须在以下位置添加标记，并回填为“文件:行号 + 核对项”：
-
-| 计划位置 | 需要核对的内容 |
-|---|---|
-| `src/engine/real.py` | NVIDIA Audio2Face-3D SDK 的模块名/工厂签名/模型加载参数 |
-| `src/engine/real.py` | 输入张量布局（float32、16k、帧长/上下文）与状态式流式调用方式 |
-| `src/engine/real.py` | 输出 blendshape 顺序、坐标系与时间戳语义 |
-| `src/pipeline/renderer_browser.py` | Playwright/Chromium 版本与启动参数、CDP 取帧路径、页面与 `web/` 内核的握手协议、帧色彩空间 |
-| `src/pipeline/renderer_offscreen.py` | EGL/OSMesa 可用性、GL 上下文与线程绑定、GPU 显存占用 |
-| `scripts/check_autodl_env.py` | CUDA 驱动 / TRT 版本 / GPU 型号 / 磁盘空间的实际检测命令 |
-| `scripts/setup_autodl.sh` | A2F SDK wheel、TensorRT engine 缓存目录与 SM 架构后缀、Chromium 系统依赖 |
-| `src/rtc/hub.py` | TURN/WHIP 部署拓扑与 ICE 超时 |
+> **完整索引已迁移到 [§13](#13-todoverify_on_cloud-全量索引阶段-5-收尾)**（阶段 5 收尾时按 AGENT.md §3.2 要求重扫全仓库，给出文件路径 + 行号 + 核对项）。
+> 阶段 1 交付时数量为 0；阶段 4 用浏览器实机验证过渲染路径，因此 `renderer_browser`/`renderer_offscreen` 的原计划项已收敛，只剩云端 SDK 与部署侧 9 项。
 
 约定：标记格式固定为 `# TODO(VERIFY_ON_CLOUD): <具体接口或参数>`，禁止在未核对的情况下假设底层签名。
 
@@ -459,3 +447,75 @@ tv       : body=rgb(255,255,255) badge=rgba(255,255,255,0.88) controls=rgb(255,2
 ### 12.5 阶段 4 的 `TODO(VERIFY_ON_CLOUD)` 索引
 
 仍为 **0**：浏览器渲染与 WebRTC 都是本地可验证路径；GPU/TRT 相关核对项全部留待阶段 5（清单见 §4）。
+
+## 13. 阶段 5 实现、全量 TODO 索引与最终架构权衡（2026-12-04）
+
+> 范围：`src/engine/real.py`、`src/engine/factory.py`、`configs/settings.py`（real/AutoDL 段）、`scripts/check_autodl_env.py`、`scripts/setup_autodl.sh`、`requirements-autodl.txt`、`tests/unit/test_engine_real.py`、README/ARCHITECTURE 的部署章节。
+
+### 13.1 阶段 4 收尾的两处修正
+
+| # | 文件 | 修正 |
+|---|---|---|
+| 1 | [src/pipeline/renderer.py](../src/pipeline/renderer.py) `_boot()` | `chromium.launch()` 失败且**没有** `channel` 可回退时改为 `raise`，不再吞掉真实启动错误（只有“完整 Chromium 缺失”这一种情况才回退到 bundled headless shell） |
+| 2 | [src/api/audio_ws.py](../src/api/audio_ws.py) `_receive_loop()` | `end` 时 `chunker.flush()` 的补零尾包在 `render_mode="headless"` 下同样 `await session.headless.push_audio(...)`，尾包不再丢音频 |
+
+### 13.2 `RealA2FEngine` 设计要点
+
+1. **继承 `StreamingA2FEngine`**：16 kHz 有界环、60 FPS 墙钟调度、零填充尾帧、`reset(epoch)` 语义全部复用；只实现 `_infer()`，因此管线 1/2 的行为与 Mock 完全一致。
+2. **第三方 API 零假设**：NVIDIA Audio2Face-3D 通过自有的窄接口 `RealtimeA2FBackend`（`infer / reset / close / info`）注入，由运营方提供适配器（`REAL_ENGINE_MODULE` / `REAL_ENGINE_FACTORY`）。
+3. **延迟导入**：`tensorrt` 仅在 `_import_tensorrt()` 里 `importlib.import_module`；`src.engine.factory` 只在 `real` 分支内 `from src.engine.real import RealA2FEngine`。`check_phase1.py` 的 *mock engine isolation* 在纯 CPU 下持续 PASS（`tensorrt/torch/cuda/pycuda/onnxruntime` 均不在 `sys.modules`，且 `src.engine.real` 也不被导入）。
+4. **完整的上/下游处理**：`_prepare_input()` 做 `float32` + C 连续 + 裁剪 + 有界上下文窗口；`normalize_backend_weights()` 做前缀匹配、未知目标忽略、NaN/inf 丢弃、`[0,1]` 钳制；`_infer()` 的异常转 `EngineUnavailableError` 并计入 `infer_errors`。
+5. **降级路径可读**：缺 TRT / TRT 过旧 / 适配器模块缺失 / 适配器接口不全 → 四种 `EngineUnavailableError`，`/ws/audio` 统一回 `engine_unavailable` 错误帧。
+6. **SM 专属 TensorRT 缓存**：`engine_cache_path()` → `<model>_<precision>_sm<major><minor>.engine`；`query_gpu_info()` 解析 `nvidia-smi --query-gpu=compute_cap,name,memory.total`（无 Python GPU 依赖），失败时可用 `REAL_ENGINE_SM_ARCH` 覆盖，仍未知则**禁用缓存**而不是写错文件名。
+
+### 13.3 `TODO(VERIFY_ON_CLOUD)` 全量索引（9 项）
+
+重扫全仓库（`*.py` / `*.txt` / `*.sh`，排除 `.venv`）得到的全部标记：
+
+| # | 文件:行号 | 核对项 |
+|---|---|---|
+| 1 | [src/engine/real.py:77](../src/engine/real.py#L77) | `BackendConfig` 字段是否覆盖真实 SDK 所需（网络权重目录布局、execution context/stream 选项、precision 开关），多余的项要删掉 |
+| 2 | [src/engine/real.py:108](../src/engine/real.py#L108) | 适配器背后 `infer` 的真实调用序列（输入张量布局/dtype、流式状态句柄、输出 blendshape 顺序与单位） |
+| 3 | [src/engine/real.py:358](../src/engine/real.py#L358) | `tensorrt` wheel 与镜像 CUDA runtime 的配对（cu12x），以及该镜像是否需要把 CUDA 库加到 `LD_LIBRARY_PATH` |
+| 4 | [src/engine/real.py:410](../src/engine/real.py#L410) | 适配器需用 `trt.Runtime.deserialize_cuda_engine` 读取 `config.engine_cache_path`，文件缺失/版本不符时重建并落盘 |
+| 5 | [src/engine/real.py:449](../src/engine/real.py#L449) | A2F-3D plan 在目标卡上需要多少 warmup 帧才能稳定延迟（TRT 惰性 kernel 选择） |
+| 6 | [src/engine/real.py:469](../src/engine/real.py#L469) | 流式契约：`prepared` 是否需要 `(1,N)`/`(N,1)`、输入是 float32 `[-1,1]` 还是 int16、帧间状态如何推进、`pts_ms` 是否参与推理 |
+| 7 | [src/rtc/hub.py:352](../src/rtc/hub.py#L352) | AutoDL 出口/NAT 拓扑与可用的 TURN（或 WHIP 网关）；仅 host candidate 只适用于本机/内网 |
+| 8 | [requirements-autodl.txt:11](../requirements-autodl.txt#L11) | 与镜像匹配的 `tensorrt` wheel（cu124/cu126/cu128）固定方式，装完重跑自检 |
+| 9 | [requirements-autodl.txt:25](../requirements-autodl.txt#L25) | NGC 运行时/权重的确切 tag、权重目录布局与 `.engine` 缓存目录记录 |
+
+> 阶段 4 原先计划里的 Playwright/CDP 取帧、Chromium 启动参数等项已在本地实机验证（§12.2），因此不再作为云端待核对项。
+
+### 13.4 自测结果
+
+| 命令 | 结果 |
+|---|---|
+| `python scripts/check_phase1.py` | 8 项 PASS（36 模块；142 导入边 / 140 运行时边无环；0 分层违规；87 个文本文件 UTF-8/LF；**mock engine isolation PASS**） |
+| `pytest`（全量） | **160 passed**（阶段 4 的 146 + `test_engine_real.py` 14 条） |
+| `mypy`（strict + pydantic 插件） | `Success: no issues found in 40 source files` |
+| `python scripts/check_autodl_env.py`（本机 GTX 1660 SUPER / 无 TRT） | 8 项检查：driver/CUDA/Playwright PASS，TensorRT FAIL（预期），GPU 6 GB WARN，data dir WARN（非 AutoDL 数据盘），adapter 占位 WARN；`RESULT: FAIL`、exit 1 —— 纯 CPU 机器**不崩且结论可读** |
+| `bash -n scripts/setup_autodl.sh` | 语法检查通过（GNU bash 5.3） |
+| `python tests/test_stream_client.py` | 10/10 PASS（阶段 2 回归，`EngineUnavailableError` 语义改动未影响 mock 路径） |
+| `python tests/test_rtc_loopback.py` | 8/8 PASS（阶段 3 回归） |
+| `python tests/test_headless_pipeline.py` | 16/16 PASS（阶段 4 回归，browser 后端） |
+
+`test_engine_real.py` 覆盖：版本比较、SM 推导、SM 缓存命名（含非法字符清洗与未知架构禁用）、`nvidia-smi` 解析、weights 归一化、四种降级路径（缺 TRT / TRT 过旧 / 适配器模块缺失 / 适配器接口不全）、适配器跑通（warmup + 推理 + reset + close + 缓存路径 + SM 覆盖 + 有界上下文窗口），以及**子进程验证 `ENGINE_TYPE=mock` 不导入任何 GPU 模块与 `src.engine.real`**。
+
+### 13.5 SPEC 阶段 5 验收对照
+
+| 验收标准 | 证据 | 结果 |
+|---|---|---|
+| `ENGINE_TYPE=mock` 在无 GPU 环境完全不加载 TensorRT/CUDA，无 `ImportError` | `check_phase1.py` 的 mock engine isolation PASS；`test_mock_engine_never_imports_gpu_modules_or_real_engine` 子进程断言 GPU 模块列表为空且 `src.engine.real` 未导入 | ✅ |
+| `REVIEW_NOTES.md` 完整列出所有 `TODO(VERIFY_ON_CLOUD)` 位置及核对项 | §13.3 表格（9 项，文件 + 行号 + 核对项） | ✅ |
+| 全量 `pytest` 通过 | 160 passed | ✅ |
+
+### 13.6 最终架构权衡（全项目）
+
+1. **双管线共用媒体总线**：管线 1 中继浏览器 canvas/audio，管线 2 发布无头渲染帧，两者都只是往 `MediaChannel` 写 `VideoPacket`/`AudioPacket`；`/tv` 无法也无需感知来源。收益是只有一个订阅端、一套 PTS 逻辑、一套 WebRTC 故障面。
+2. **`epoch` 单一事实来源**：`SessionContext` 独占计数，`reset(epoch)` 显式下推给频道、无头管线与引擎；订阅端 Track 的 RTP 时间戳跨 epoch 只增不减。代价是每个组件都要接受“外部 epoch”参数，收益是彻底消除计数器漂移与浏览器解码器回退。
+3. **时间统一走 `perf_counter`**：Windows `time.monotonic()` 只有 ~65 Hz，会直接毁掉 60 FPS 节奏与亚毫秒指标；`src.core.clock.now_s()` 是唯一时间源，并启用 1 ms OS 定时器。
+4. **协程零阻塞**：推理、重采样、像素转换、PNG 解码全部在线程池或独立线程（Playwright 私有事件循环）；事件循环只做编排。这让 8 路并发与单路表现一致。
+5. **一切缓冲有界且丢最旧**：16k 引擎环、48k 音频环、频道广播队列、下发行、渲染 latest-wins 快照，全部有上限并打点，杜绝 OOM。
+6. **第三方边界用适配器隔离**：Audio2Face-3D 走 `RealtimeA2FBackend`，TensorRT 走 `_import_tensorrt()`，渲染器走 `BaseRenderer`（browser/mock/offscreen 三实现）。未知 API 一律 `TODO(VERIFY_ON_CLOUD)`，可测的数据转换与错误处理全部本地实现。
+7. **可回归的工程卫生**：`check_phase1.py` 守分层/无环/注解/编码/GPU 隔离；三个验收脚本覆盖两条管线的真实链路；`tests/process_utils.py` 按进程树启停并校验残留，避免验收本身污染机器。
+8. **已知残留风险**：无头渲染依赖 CDN 上的 Three.js（SPEC 要求免构建，离线可改 importpath 到 `web/vendor/`）；单会话一个 Chromium 进程，多路 headless 并发需要按显存/CPU 规划；`RENDER_BACKEND=offscreen` 仍为可选优化项，尚未实现。

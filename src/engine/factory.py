@@ -1,8 +1,8 @@
 """Engine factory selected by ``ENGINE_TYPE``.
 
-Phase 2 ships the mock engine only; the NVIDIA Audio2Face-3D backend arrives in
-phase 5 and must stay behind a lazy import so that ``ENGINE_TYPE=mock`` never
-touches CUDA/TensorRT modules.
+``src.engine.real`` is imported **inside** the ``real`` branch on purpose: the
+mock path must never touch ``tensorrt`` / CUDA modules (AGENT.md, enforced by
+``scripts/check_phase1.py``'s *mock engine isolation* check).
 """
 
 from __future__ import annotations
@@ -17,8 +17,7 @@ def create_engine(settings: Settings, executor: MediaExecutor) -> BaseA2FEngine:
     if settings.engine_type == "mock":
         return MockA2FEngine(settings, executor)
     if settings.engine_type == "real":
-        raise EngineUnavailableError(
-            "ENGINE_TYPE=real is delivered in phase 5 (RealA2FEngine); "
-            "use ENGINE_TYPE=mock on CPU-only development machines"
-        )
-    raise ValueError(f"unknown ENGINE_TYPE: {settings.engine_type!r}")
+        from src.engine.real import RealA2FEngine  # noqa: PLC0415 - lazy GPU path
+
+        return RealA2FEngine(settings, executor)
+    raise EngineUnavailableError(f"unknown ENGINE_TYPE: {settings.engine_type!r}")

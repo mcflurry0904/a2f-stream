@@ -1,4 +1,11 @@
-"""Blendshape engine package."""
+"""Blendshape engine package.
+
+Only the CPU-safe pieces are re-exported here. ``RealA2FEngine`` lives in
+:mod:`src.engine.real` and is imported lazily by
+:func:`src.engine.factory.create_engine` for ``ENGINE_TYPE=real``, so a
+CPU-only process never loads the GPU path (it is also the module that would
+import ``tensorrt`` inside its methods).
+"""
 
 from src.engine.base import (
     BaseA2FEngine,

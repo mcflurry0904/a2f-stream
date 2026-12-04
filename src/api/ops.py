@@ -41,7 +41,7 @@ async def health(request: Request) -> JSONResponse:
         "status": "ok" if data_dir_ok else "degraded",
         "app": settings.app_name,
         "version": settings.app_version,
-        "phase": 4,
+        "phase": 5,
         "engine_type": settings.engine_type,
         "engine_fps": settings.engine_fps,
         "sample_rate": settings.default_sample_rate,
@@ -103,7 +103,7 @@ async def info(request: Request) -> dict[str, object]:
     return {
         "app": settings.app_name,
         "version": settings.app_version,
-        "phase": 4,
+        "phase": 5,
         "engine_type": settings.engine_type,
         "engine_fps": settings.engine_fps,
         "sample_rate": settings.default_sample_rate,

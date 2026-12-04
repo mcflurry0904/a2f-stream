@@ -411,9 +411,12 @@ class HeadlessBrowserRenderer(BaseRenderer):
         try:
             self._browser = await self._playwright.chromium.launch(**launch)
         except Exception:
-            if "channel" in launch:  # full build missing -> bundled headless shell
-                launch.pop("channel")
-                self._browser = await self._playwright.chromium.launch(**launch)
+            if "channel" not in launch:
+                # No channel fallback available: surface the real launch error.
+                raise
+            # Full Chromium build missing -> retry with the bundled headless shell.
+            launch.pop("channel")
+            self._browser = await self._playwright.chromium.launch(**launch)
 
         self._context = await self._browser.new_context(
             viewport={"width": self.width, "height": self.height},

@@ -349,6 +349,9 @@ class RtcHub:
         self.channels = channels
         self.executor = executor
         self._peers: dict[str, SignalingPeer] = {}
+        # TODO(VERIFY_ON_CLOUD): confirm the AutoDL egress/NAT topology and the
+        # TURN (or WHIP gateway) actually reachable from the public internet;
+        # host candidates alone only work on localhost/LAN.
         self.rtc_configuration = RTCConfiguration(
             iceServers=[RTCIceServer(urls=url) for url in settings.ice_server_list]
         )

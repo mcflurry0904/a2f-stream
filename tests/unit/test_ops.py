@@ -13,7 +13,7 @@ def test_health_reports_runtime_state(client: TestClient) -> None:
     payload = response.json()
     assert payload["status"] == "ok"
     assert payload["app"] == "a2f-stream"
-    assert payload["phase"] == 4
+    assert payload["phase"] == 5
     assert payload["engine_type"] == "mock"
     assert payload["engine_fps"] == 60
     assert payload["sample_rate"] == 16000
@@ -56,7 +56,7 @@ def test_arkit_catalog(client: TestClient) -> None:
 
 def test_info_endpoint_exposes_client_defaults(client: TestClient) -> None:
     payload = client.get("/api/info").json()
-    assert payload["phase"] == 4
+    assert payload["phase"] == 5
     assert payload["engine_fps"] == 60
     assert payload["arkit_count"] == 52
     assert payload["chunk_ms"] == 20

@@ -13,13 +13,14 @@
 | 阶段 1 | 架构设计、协议契约与接口定义 | ✅ 已通过评审 |
 | 阶段 2 | 后端核心引擎 + Mock 闭环 + 单元测试 | ✅ 已通过评审 |
 | 阶段 3 | 管线 1 闭环（`/workbench` + `/tv` + WebRTC 信令） | ✅ 已通过评审 |
-| 阶段 4 | 管线 2 闭环（无头渲染 + 音画合流推流） | ✅ **已完成，等待验收** |
-| 阶段 5 | AutoDL 真实引擎封装 + 部署脚本 + Review 文档 | ⬜ 未开始 |
+| 阶段 4 | 管线 2 闭环（无头渲染 + 音画合流推流） | ✅ 已通过评审 |
+| 阶段 5 | AutoDL 真实引擎封装 + 部署脚本 + Review 文档 | ✅ **已完成，等待验收** |
 
 > 阶段 3 交付：`src/rtc/`（MediaChannel / Tracks / Relay / SignalingHub）、`/ws/rtc`、静态托管、`scripts/make_demo_glb.py` 与 `web/{workbench,tv,shared}`。
 > 阶段 4 交付：`src/pipeline/`（`HeadlessBrowserRenderer` / `MockRenderer` / `HeadlessPipeline` / `WebRTCStreamPublisher`）、`web/headless/`、`/ws/audio` 的 `render_mode="headless"`、`tests/test_headless_pipeline.py`。
 > 阶段 4 同时统一了两个前端的视觉风格（`web/shared/theme.css`，白底黑字极简），3D 舞台改为浅灰棚拍背景。
-> 阶段 5 的 `RealA2FEngine` 与 AutoDL 脚本仍未实现。
+> 阶段 5 交付：`src/engine/real.py`（`RealA2FEngine` + `RealtimeA2FBackend` 适配器契约 + SM 架构 TensorRT 缓存命名）、`scripts/check_autodl_env.py`、`scripts/setup_autodl.sh`、`requirements-autodl.txt` 与完整的 `TODO(VERIFY_ON_CLOUD)` 索引（[REVIEW_NOTES.md §13](REVIEW_NOTES.md)）。
+> NVIDIA Audio2Face-3D 的 SDK 调用按其分发方式由云端适配器提供，仓库不假设其 API（详见 §13）。
 
 ---
 
@@ -70,6 +71,9 @@ python -m venv .venv
 # 6) 架构与编码自检、严格类型检查
 .venv\Scripts\python.exe scripts\check_phase1.py
 .venv\Scripts\python.exe -m mypy
+
+# 7) AutoDL 环境自检（纯 CPU 机器会打印 FAIL/WARN 但不会崩，可用于 CI 冒烟）
+.venv\Scripts\python.exe scripts\check_autodl_env.py --allow-mock
 ```
 
 ```bash
@@ -178,7 +182,99 @@ PHASE 1 CHECKS PASSED
    `sessions` 为空；`RENDER_PROCESS_MARKER` 标记的 Chromium 进程数为 0。
 
 `RENDER_BACKEND=mock` 是给单测/CI 用的轻量示意渲染器（画面左下角标注 `MOCK RENDERER`），
-不解析 glTF 几何，**不作为验收渲染路径**。`RENDER_BACKEND=offscreen` 预留给阶段 5。
+不解析 glTF 几何，**不作为验收渲染路径**。`RENDER_BACKEND=offscreen`（EGL/OSMesa）是可选的后续优化项，当前未实现。
+
+---
+
+## AutoDL 上云部署（阶段 5）
+
+前提：AutoDL 镜像已带 NVIDIA 驱动（CUDA 12.8+）与 `python3`。TensorRT 由 `requirements-autodl.txt` 安装，A2F-3D 运行时按 NGC 说明单独安装。
+
+```bash
+# 1) 拉代码
+cd /root && git clone <repo> a2f-stream && cd a2f-stream
+
+# 2) 一键幂等安装（pip 镜像 + requirements + Chromium + 数据盘目录 + .env + 自检）
+bash scripts/setup_autodl.sh
+#   可选参数：--mirror tsinghua|none  --skip-browser  --data-dir /root/autodl-tmp/a2f-stream
+```
+
+脚本做四件事，每一步都可重复执行：创建/复用 `.venv` → 配置 pip 镜像并安装
+`requirements-autodl.txt`（含 TensorRT）→ `python -m playwright install chromium`
+→ 建 `DATA_DIR/{models,trt_cache,logs}` 并生成 `.env`（已存在则不覆盖），最后跑
+`scripts/check_autodl_env.py` 校验环境。
+
+```bash
+# 3) 环境自检（任何时候都可以单独跑）
+python scripts/check_autodl_env.py            # 人读表格，FAIL 时 exit 1
+python scripts/check_autodl_env.py --json     # 机器可读
+```
+
+检查项：CUDA 版本（`>= AUTODL_MIN_CUDA`，默认 12.8）、TensorRT（`>= REAL_ENGINE_MIN_TENSORRT`，
+默认 10.13）、GPU 型号/SM 算力/显存、`DATA_DIR` 剩余空间（`>= AUTODL_MIN_FREE_GB`）、
+Playwright Chromium、A2F 适配器模块是否可导入。**在纯 CPU 机器上它不会崩，只会打印 FAIL/WARN。**
+
+### 接入真实引擎
+
+仓库不假设 NVIDIA SDK 的 API（见 [REVIEW_NOTES.md §13](REVIEW_NOTES.md)）。你需要提供一个薄适配器：
+
+```python
+# my_a2f_adapter.py  —— 放在 PYTHONPATH 上即可
+from src.engine.real import BackendConfig, RealtimeA2FBackend
+
+class MyA2FBackend:            # 必须实现 infer / reset / close / info
+    def __init__(self, config: BackendConfig) -> None:
+        # 在这里加载 NGC 运行时、反序列化 config.engine_cache_path（SM 专属 .engine）
+        ...
+    def infer(self, samples, pts_ms):   # samples: float32 mono 16k, 每帧 ~267 样本
+        return {"jawOpen": 0.42, "mouthSmileLeft": 0.1, ...}
+    def reset(self) -> None: ...
+    def close(self) -> None: ...
+    @property
+    def info(self):
+        return {"compute_capability": "8.9"}   # 用于 TensorRT 缓存命名
+
+def create_backend(config: BackendConfig) -> RealtimeA2FBackend:
+    return MyA2FBackend(config)
+```
+
+```bash
+# .env
+ENGINE_TYPE=real
+REAL_ENGINE_MODULE=my_a2f_adapter
+REAL_ENGINE_FACTORY=create_backend
+REAL_ENGINE_MODEL_PATH=/root/autodl-tmp/a2f-stream/models/a2f_v3
+REAL_ENGINE_PRECISION=fp16
+RENDER_BACKEND=browser
+DATA_DIR=/root/autodl-tmp/a2f-stream
+```
+
+TensorRT 引擎缓存文件名固定带 SM 架构：`<model>_<precision>_sm89.engine`（`sm86`/`sm89`/`sm90`…）。
+**不同卡型的 `.engine` 绝不通用**；若 `nvidia-smi` 无法报告 `compute_cap`，请显式设置
+`REAL_ENGINE_SM_ARCH=sm89`，否则缓存会被自动禁用（而不是写一个错误命名的文件）。
+
+常见降级对照：
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `engine_unavailable`：TensorRT is not available | 未装 TRT 或不在 GPU 机器 | `pip install -r requirements-autodl.txt` |
+| `engine_unavailable`：cannot import adapter module | `REAL_ENGINE_MODULE` 还是占位值 | 按上面示例提供适配器 |
+| `engine_unavailable`：older than the required 10.13 | TRT 版本过低 | 升级 wheel 后重跑自检 |
+
+---
+
+## 双管线验收指南（本地 + 云端通用）
+
+| # | 验收内容 | 本地（纯 CPU） | AutoDL（GPU） |
+|---|---|---|---|
+| 1 | 引擎/协议/队列单测 | `pytest` | `pytest` |
+| 2 | 管线 1（浏览器渲染 + WebRTC） | `python tests/test_stream_client.py`（10 项）+ `python tests/test_rtc_loopback.py`（8 项）+ 浏览器 `/workbench` → `/tv` | 同左（`ENGINE_TYPE=real`） |
+| 3 | 管线 2（服务端无头渲染） | `python tests/test_headless_pipeline.py`（16 项，需 Chromium） | 同左 |
+| 4 | 环境就绪 | — | `python scripts/check_autodl_env.py` |
+| 5 | 运维接口 | `curl /health`、`curl /metrics` | 同左 |
+
+云端建议顺序：`check_autodl_env.py` → `pytest` → `test_stream_client.py`（`ENGINE_TYPE=real`，
+观察 `/metrics` 的 `avg_infer_ms` 与 `late_frames`）→ `test_headless_pipeline.py` → 浏览器双端联调。
 ---
 
 ## 架构速览
@@ -208,7 +304,7 @@ docs/           # 架构与协议文档
 src/
   api/          # FastAPI 路由（阶段 2–4）
   core/         # 队列、媒体包、执行器/指标、SessionContext
-  engine/       # MockA2FEngine（阶段 2）；RealA2FEngine 在阶段 5
+  engine/       # MockA2FEngine + RealA2FEngine（适配器隔离、SM 缓存命名）
   pipeline/     # 无头渲染 + 音画合流 + 频道发布（阶段 4）
   rtc/          # MediaChannel / Tracks / Relay / 信令（阶段 3）
   schemas/      # 线上协议模型
@@ -230,10 +326,9 @@ assets/models/  # 示例 ARKit .glb
 
 ---
 
-## 下一阶段入口条件
+## 云端上线前置条件
 
-阶段 4 评审通过后进入阶段 5：
-
-1. 实现 `RealA2FEngine`（延迟导入 TensorRT / CUDA，`ENGINE_TYPE=mock` 时不得触发 GPU 依赖）；
-2. 交付 `scripts/check_autodl_env.py` 与 `scripts/setup_autodl.sh`；
-3. 在 `REVIEW_NOTES.md` 汇总全部 `# TODO(VERIFY_ON_CLOUD)` 位置与核对项，全量 `pytest` 通过。
+五个阶段的本地交付已全部完成。真正切换到 `ENGINE_TYPE=real` 前，需要在目标 AutoDL 实例上完成
+[REVIEW_NOTES.md §13](REVIEW_NOTES.md) 列出的 9 项 `# TODO(VERIFY_ON_CLOUD)` 核对（TRT wheel、
+A2F-3D 运行时与适配器、张量布局/流式调用、SM 缓存、TURN/WHIP 等），并跑通
+`check_autodl_env.py`、`pytest`、两条端到端脚本。

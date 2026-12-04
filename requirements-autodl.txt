@@ -1,13 +1,29 @@
 # AutoDL (Ubuntu + NVIDIA GPU) only. Never install this file on a CPU-only
 # machine: the mock engine must stay importable without CUDA/TensorRT.
+#
+#   bash scripts/setup_autodl.sh        # recommended: env check + install + .env
+#
 -r requirements-base.txt
 
-# TODO(VERIFY_ON_CLOUD): pin the TensorRT version that ships with the AutoDL
-# image (SPEC targets >= 10.13) and verify wheel availability for the image.
+# TensorRT runtime. `tensorrt` must match the CUDA version of the AutoDL image
+# (SPEC targets >= 10.13). The wheel ships its own CUDA libs; the NVIDIA driver
+# comes from the image, never from pip.
+#   TODO(VERIFY_ON_CLOUD): pin the exact wheel that matches the selected image
+#   (cu124 / cu126 / cu128) and re-run scripts/check_autodl_env.py afterwards.
 tensorrt>=10.13,<11
 
-# TODO(VERIFY_ON_CLOUD): install the NVIDIA Audio2Face-3D runtime and its
-# adapter package, then point REAL_ENGINE_MODULE / REAL_ENGINE_FACTORY at the
-# thin adapter that implements src.engine.base.BaseA2FEngine.
-# The SDK is distributed through NVIDIA NGC, not PyPI; record the exact wheel
-# or container tag used on AutoDL in REVIEW_NOTES.md.
+# The NVIDIA Audio2Face-3D runtime is distributed through NVIDIA NGC, not PyPI,
+# so it is intentionally NOT listed here. Install it per the NGC instructions and
+# expose a thin adapter module that implements
+# `src.engine.real.RealtimeA2FBackend`:
+#
+#   def create_backend(config: BackendConfig) -> RealtimeA2FBackend: ...
+#
+# then set:
+#   REAL_ENGINE_MODULE=<adapter module>
+#   REAL_ENGINE_FACTORY=create_backend
+# TODO(VERIFY_ON_CLOUD): record the exact NGC container/wheel tag, the network
+# weights layout and the `.engine` cache directory used on the target host.
+#
+# Playwright (pipeline 2 headless renderer) ships with requirements-base.txt;
+# run `python -m playwright install chromium` once after installing.

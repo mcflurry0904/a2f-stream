@@ -375,6 +375,12 @@ async def _receive_loop(
             remainder = chunker.flush()
             if remainder is not None:
                 await session.engine.feed_audio(remainder)
+                if session.headless is not None:
+                    # The padded tail is real audio too: render it on the new
+                    # timeline instead of letting the last chunk go silent.
+                    await session.headless.push_audio(
+                        remainder, session.sample_rate, session.channels
+                    )
             await session.engine.end_stream()
             metrics.inc("end_commands_total")
             return "end"

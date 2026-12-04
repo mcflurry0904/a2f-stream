@@ -108,8 +108,8 @@ src/
 ├── engine/
 │   ├── streaming.py               # 有界缓冲 + 60 FPS 调度 + 尾帧 ✅ 阶段 2
 │   ├── mock.py                    # MockA2FEngine ✅ 阶段 2
-│   ├── real.py                    # RealA2FEngine（阶段 5，延迟导入）
-│   └── factory.py                 # ENGINE_TYPE 选择 ✅ 阶段 2
+│   ├── real.py                    # RealA2FEngine + 适配器契约 + SM 缓存命名 ✅ 阶段 5
+│   └── factory.py                 # ENGINE_TYPE 选择（real 分支内延迟导入）✅ 阶段 2/5
 ├── pipeline/                      # ✅ 阶段 4
 │   ├── headless.py                # HeadlessPipeline：视频/音频双环，共享 t0
 │   ├── renderer.py                # HeadlessBrowserRenderer（主方案）+ MockRenderer（CI）+ 工厂
@@ -132,10 +132,10 @@ web/
 scripts/
 ├── check_phase1.py                # 架构/编码/契约自检 ✅
 ├── make_demo_glb.py               # ✅ 阶段 3（生成 52 morph target 的示例模型）
-├── check_autodl_env.py            # 阶段 5
-└── setup_autodl.sh                # 阶段 5
+├── check_autodl_env.py            # ✅ 阶段 5（CUDA/TRT/GPU/数据盘/Chromium/适配器）
+└── setup_autodl.sh                # ✅ 阶段 5（幂等安装 + .env + 自检）
 tests/
-├── unit/                          # 契约 + 阶段 2/3 单元测试 ✅
+├── unit/                          # 契约 + 阶段 2–5 单元测试 ✅
 ├── test_stream_client.py          # 阶段 2 压测脚本（TTFT / FPS / reset 延迟）✅
 ├── test_rtc_loopback.py           # 阶段 3 WebRTC 闭环脚本 ✅
 └── test_headless_pipeline.py      # ✅ 阶段 4 端到端脚本（含僵尸进程检查）
@@ -587,11 +587,53 @@ mypy                              -> Success: no issues found in 19 source files
 
 ---
 
-## 15. 阶段 1 未覆盖的内容（按计划留给后续阶段）
+## 15. 阶段演进（已完成）
 
-- 阶段 2：`MockA2FEngine` 实现、音频分块/环形缓冲、`/ws/audio` 服务、单元测试与压测脚本、`/health` `/metrics` 的实际返回。
-- 阶段 3：`/workbench`、`/tv`、Three.js 前端、aiortc 信令与浏览器中继。
-- 阶段 4：无头渲染器实现（Playwright + Headless Chromium 复用 Three.js 内核，本地测试用 MockRenderer）、音画合流、端到端推流脚本与资源泄漏验证。
-- 阶段 5：`RealA2FEngine`、AutoDL 环境自检与安装脚本、README/REVIEW 文档完善。
+- 阶段 2 ✅：`MockA2FEngine`、音频分块/环形缓冲、`/ws/audio`、`/health` `/metrics`、单测与压测脚本。
+- 阶段 3 ✅：`/workbench`、`/tv`、Three.js 前端、aiortc 信令与浏览器中继。
+- 阶段 4 ✅：无头渲染器（Playwright + Headless Chromium 复用 Three.js 内核，本地测试用 MockRenderer）、音画合流、端到端推流脚本与资源泄漏验证。
+- 阶段 5 ✅：`RealA2FEngine`（适配器隔离 + SM 架构缓存命名）、AutoDL 环境自检与安装脚本、README/REVIEW 文档完善。
 
-所有 `TODO(VERIFY_ON_CLOUD)` 将在相应实现落地时加入代码，并在 [REVIEW_NOTES.md](../REVIEW_NOTES.md) 中维护“文件:行号 + 核对项”索引。
+所有 `TODO(VERIFY_ON_CLOUD)` 的“文件:行号 + 核对项”索引见 [REVIEW_NOTES.md §13](../REVIEW_NOTES.md)。
+
+---
+
+## 16. 阶段 5：真实引擎封装与 AutoDL 部署
+
+### 16.1 为什么用「适配器」而不是直接调 SDK
+
+NVIDIA Audio2Face-3D 的运行时通过 NGC 分发，模块名、张量布局与流式调用序列都无法在本地核对。按 AGENT.md 的防幻觉红线，仓库**不假设**这些 API：`RealA2FEngine` 只依赖我们自有的窄接口 `RealtimeA2FBackend`（`infer / reset / close / info`），由运营方在云端提供一个薄适配器，用 `REAL_ENGINE_MODULE` / `REAL_ENGINE_FACTORY` 注入。凡是未知之处都以 `# TODO(VERIFY_ON_CLOUD)` 标注（见 REVIEW_NOTES §13），但上下游的数据转换、异常处理与队列流转**都已完整实现并有单测**。
+
+```mermaid
+flowchart LR
+    WS["/ws/audio PCM"] --> RING["StreamingA2FEngine<br/>16k 有界环 + 60FPS 调度 + 尾帧 + epoch"]
+    RING --> REAL["RealA2FEngine<br/>_prepare_input / normalize_backend_weights"]
+    REAL --> ADP["RealtimeA2FBackend 适配器<br/>(REAL_ENGINE_MODULE)"]
+    ADP --> SDK["NVIDIA Audio2Face-3D + TensorRT"]
+    REAL -->|"52 ARKit weights"| OUT["/ws/audio 下行 + HeadlessPipeline"]
+```
+
+### 16.2 关键实现点
+
+| 关注点 | 实现 |
+|---|---|
+| 复用流式骨架 | `RealA2FEngine(StreamingA2FEngine)`：16 kHz 环形缓冲、60 FPS 墙钟调度、零填充尾帧、`reset(epoch)` 全部继承，只实现 `_infer()` |
+| 延迟导入 | `tensorrt` 只在 `_import_tensorrt()` 里用 `importlib` 动态导入；`src.engine.factory` 在 `real` 分支内部才 import `src.engine.real`。`check_phase1.py` 的 *mock engine isolation* 在纯 CPU 下持续 PASS |
+| 失败降级 | 缺 TensorRT / 版本过低 / 适配器模块缺失 / 适配器未实现接口 → 一律 `EngineUnavailableError`（`/ws/audio` 转成 `engine_unavailable` 错误帧），消息里带可执行的修复指引 |
+| 输入转换 | `_prepare_input()`：`float32`、C 连续、裁剪到 `[-1, 1]`；`REAL_ENGINE_CONTEXT_MS` 可加窗口，窗口长度**有界**（只保留最近 N 个样本） |
+| 输出归一化 | `normalize_backend_weights()`：容忍 `ARKit_` / `blendShape1.` 前缀，忽略未知目标，丢弃 NaN/inf，钳到 `[0, 1]`，最终仍是标准 52 键 |
+| **SM 架构缓存** | `engine_cache_path()` 生成 `<model>_<precision>_sm<major><minor>.engine`（如 `a2f_v3_fp16_sm89.engine`）；架构未知（`nvidia-smi` 无 `compute_cap` 且未设 `REAL_ENGINE_SM_ARCH`）时**禁用缓存**而不是写一个错误命名的文件 |
+| 架构探测 | `query_gpu_info()` 解析 `nvidia-smi --query-gpu=compute_cap,name,memory.total`，不引入任何 Python GPU 依赖 |
+| 自检 | `scripts/check_autodl_env.py`：CUDA 版本（解析 `CUDA[ UMD] Version`，跨 Windows/Linux）、TensorRT 版本、GPU 型号/SM/显存、`DATA_DIR` 剩余空间、Playwright Chromium、适配器模块 |
+| 幂等安装 | `scripts/setup_autodl.sh`：pip 镜像、`requirements-autodl.txt`、Playwright Chromium、数据盘目录、`.env` 生成（不覆盖已有），最后调用自检脚本 |
+
+### 16.3 部署拓扑
+
+| 项目 | AutoDL 约定 |
+|---|---|
+| 代码 | `/root/a2f-stream`（git clone） |
+| venv | `/root/a2f-stream/.venv`（脚本幂等创建） |
+| 数据盘 | `/root/autodl-tmp/a2f-stream`：`models/`（A2F 权重 + `.glb`）、`trt_cache/`（SM 专属 `.engine`）、`logs/` |
+| TensorRT 缓存 | `DATA_DIR/trt_cache/<model>_<precision>_sm<major><minor>.engine`，**禁止跨卡型复制** |
+| 渲染 | `RENDER_BACKEND=browser` + `python -m playwright install chromium`（`setup_autodl.sh` 已包含） |
+| 端口 | 6006；跨 NAT 需配置 `ICE_SERVERS`（见 `src/rtc/hub.py` 的 TODO） |

@@ -64,6 +64,24 @@ class Settings(BaseSettings):
     mock_tail_padding_ms: int = Field(default=300, ge=0, le=5000)
     real_engine_module: str = "TODO_VERIFY_ON_CLOUD.a2f"
     real_engine_factory: str = "create_backend"
+    # Path/identifier of the NVIDIA Audio2Face-3D network weights (cloud only).
+    real_engine_model_path: str = ""
+    real_engine_device: int = Field(default=0, ge=0, le=16)
+    real_engine_precision: Literal["fp32", "fp16", "bf16"] = "fp16"
+    # Empty = DATA_DIR/trt_cache. TensorRT engine files are SM-specific and must
+    # never be shared across GPU architectures.
+    real_engine_cache_dir: str = ""
+    # Optional override (e.g. "sm89") when nvidia-smi cannot report compute_cap.
+    real_engine_sm_arch: str = ""
+    # Extra audio context (ms) prepended to each 60 FPS frame; 0 = frame only.
+    real_engine_context_ms: float = Field(default=0.0, ge=0.0, le=2000.0)
+    real_engine_min_tensorrt: str = "10.13"
+    real_engine_warmup_frames: int = Field(default=10, ge=0, le=1000)
+
+    # --- AutoDL environment checks ----------------------------------------
+    # Minimum CUDA version the installed driver must report (SPEC: CUDA 12.8+).
+    autodl_min_cuda: str = "12.8"
+    autodl_min_free_gb: float = Field(default=20.0, ge=1.0, le=10000.0)
 
     # --- audio -------------------------------------------------------------
     default_sample_rate: int = 16000
@@ -160,12 +178,24 @@ class Settings(BaseSettings):
         return tuple(item.strip() for item in self.ice_servers.split(",") if item.strip())
 
     def ensure_directories(self) -> None:
-        for directory in (self.data_dir, self.data_dir / "logs", self.data_dir / "models"):
+        for directory in (
+            self.data_dir,
+            self.data_dir / "logs",
+            self.data_dir / "models",
+            self.trt_cache_dir,
+        ):
             directory.mkdir(parents=True, exist_ok=True)
 
     @property
     def is_windows(self) -> bool:
         return sys.platform.startswith("win")
+
+    @property
+    def trt_cache_dir(self) -> Path:
+        """Directory holding SM-architecture-specific TensorRT engine files."""
+        if self.real_engine_cache_dir.strip():
+            return Path(os.path.expanduser(self.real_engine_cache_dir.strip()))
+        return self.data_dir / "trt_cache"
 
 
 @lru_cache(maxsize=1)
