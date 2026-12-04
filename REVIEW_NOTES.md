@@ -2,7 +2,7 @@
 
 > 本文件按 AGENT.md §3.2 要求维护：关键架构权衡、接口清单、`TODO(VERIFY_ON_CLOUD)` 索引、自测结果与验收对照。
 >
-> 当前阶段：**2（后端核心引擎 + Mock 闭环 + 单元测试）已完成，等待验收**。阶段 3 的前端与 WebRTC 信令尚未实现。
+> 当前阶段：**3（管线 1 闭环）已完成，等待验收**。阶段 4 的无头渲染/推流与阶段 5 的真实引擎尚未实现。
 
 ---
 
@@ -215,10 +215,10 @@
 
 ---
 
-## 8. 进入阶段 3 的前置条件
+## 8. 进入阶段 4 的前置条件
 
-- 阶段 2 验收通过（用户在收到 `pytest tests/unit/`、`test_stream_client.py`、`/health`、`/metrics` 实测输出后明确回复“通过”）；
-- 阶段 3 只在其后开始：`web/workbench`、`web/tv`、`/ws/rtc` 信令与 `MediaChannel` 实现。
+- 阶段 3 验收通过（用户在收到 `check_phase1.py`、`pytest tests/unit/`、`mypy`、`test_rtc_loopback.py` 与浏览器手动验收结果后明确回复“通过”）；
+- 阶段 4 只在其后开始：`src/pipeline/`（`HeadlessBrowserRenderer` 复用 `web/shared/avatar.js`、`MockRenderer`、`HeadlessPipeline`、`WebRTCStreamPublisher`）与 `tests/test_headless_pipeline.py`。
 
 ---
 
@@ -305,3 +305,49 @@ $ curl http://127.0.0.1:6011/metrics
 | 2 | `reset` 时 `AudioChunker` 残留半包 | `_receive_loop()` 处理 `reset` 时先 `chunker.reset()`，并按丢弃字节数打点 `ws_audio_reset_carry_dropped_bytes_total`；新增单测 `test_reset_drops_partial_audio_packet` 断言 200 B 残包被丢弃且 reset 后首帧 `seq=0/epoch=1` |
 | 3 | 协程内忙等会阻塞事件循环 | `ENGINE_SPIN_WAIT_MS` 默认改为 `0.0`（`configs/settings.py` + `.env.example`）；`_wait_until()` 改为纯 `await asyncio.sleep()` 的 deadline 循环（最多 64 次迭代）。实测 3 轮：59.98 / 60.02 / 60.01 FPS，帧间隔 p50 16.73–16.77 ms、p90 17.3–17.9 ms |
 
+
+---
+
+## 10. 阶段 3 实现与自测（2026-12-04）
+
+> 范围：`src/rtc/`（channel / tracks / relay / hub）、`src/api/rtc_ws.py`、静态托管、`scripts/make_demo_glb.py`、`web/{shared,workbench,tv}`。
+> 未实现（按阶段边界）：`src/pipeline/` 无头渲染与推流、`RealA2FEngine`、AutoDL 脚本。
+
+### 10.1 自测结果
+
+| 项目 | 结果 |
+|---|---|
+| `python scripts/check_phase1.py` | 8 项 PASS（36 模块；109 导入边 / 107 运行时边无环；0 分层违规；74 个文本文件 UTF-8/LF；mock 引擎无 GPU 导入） |
+| `pytest tests/unit/` | **123 passed**（阶段 2 的 90 + 阶段 3 新增 33） |
+| `mypy`（strict + pydantic 插件） | `Success: no issues found in 36 source files` |
+| `python tests/test_rtc_loopback.py` | 8/8 PASS：publisher/subscriber 均 `connected`，视频 **28.75 fps @ 640×480**，音频 197 帧（峰值 6724），首帧 **1.1 ms**，频道计数 `video.published=123 / audio.published=228` |
+| `python tests/test_stream_client.py` | 10/10 PASS（阶段 2 回归：60.0 fps / TTFT 3.8 ms / reset 1.4 ms） |
+| 浏览器（Chromium） | `/workbench` 自动加载 `arkit_demo.glb` → `mesh=1 · morph targets=52 · ARKit=52/52`；内置语音推流后 `Blendshape 60.0 fps`、`WebRTC(connected)`、会话自然结束后回到空闲；`/tv/?channel=tv-demo` → `已连接 · 640×480 · readyState=4 · RTT 0 ms` |
+
+> 浏览器验证说明：本机是无显示表面的 headless 环境，后台标签页会暂停 `requestAnimationFrame`。为此 `web/shared/avatar.js` 增加看门狗：rAF 停摆 250 ms 后改用 33 ms 定时渲染，保证 `captureStream` 在后台标签页/headless 下仍有帧可采；真实桌面浏览器仍由 rAF 驱动。
+
+### 10.2 关键实现决策
+
+1. **共享渲染内核**：`web/shared/avatar.js` 是唯一的 glTF→ARKit 映射实现（52 名称容错匹配、缺失检测、权重平滑），`/workbench` 与阶段 4 的 `HeadlessBrowserRenderer` 共用，避免两套逻辑漂移。
+2. **中继限流**：`IncomingMediaRelay` 用漏桶把发布端限制到 `RELAY_MAX_FPS`，并按 `RELAY_MAX_*` 等比降分辨率。实测严格“最小间隔”算法会丢掉 30 fps 源的约 1/3 帧（19.7 fps），改用预算累加后恢复到 28.75 fps。
+3. **频道与 epoch 联动**：`/ws/audio` 的 `start` 即为会话绑定 `MediaChannel`（`session.media_channel`），因此 `reset` 会按阶段 1 契约清空订阅队列；`MediaChannel` 发布时用自身 `epoch` 盖章。
+4. **订阅端节奏**：`ChannelVideoTrack` 以 PTS 差值排程，落后 > 200 ms 跳到队列最新帧；`ChannelAudioTrack` 固定 20 ms 帧、欠载补静音，采样率不匹配时直接停轨而不是变速播放。
+5. **显式关闭信令 socket**：ASGI 下仅 `return` 不会让 TestClient 侧收到 close 帧（客户端会挂起），因此 `/ws/rtc` 在 `finally` 中显式 `ws.close(1000)`。
+6. **示例资产**：`scripts/make_demo_glb.py` 生成 721 KB 的 GLB（约 1.1k 顶点、52 个空间局部化 morph target），`/api/models` 自动列出并被工作台默认选中。
+
+### 10.3 SPEC 阶段 3 验收对照
+
+| 验收标准 | 证据 | 结果 |
+|---|---|---|
+| 上传 ARKit `.glb` 正常渲染，缺权重时有提示不崩溃 | 工作台默认加载 `arkit_demo.glb` 并显示 `ARKit=52/52`；缺权重时展示黄色告警列表（`describe().missing`） | ✅ |
+| 上传 `.wav` 点击开始，模型嘴型由 Mock 引擎实时驱动 | 浏览器实测 `Blendshape 60.0 fps`、`seq` 递增、会话 335 帧后自然结束；`tests/test_stream_client.py` 覆盖后端 60 fps | ✅ |
+| `/tv` 输入同频道实时看到并听到音画同步流，角标显示 FPS 与状态 | `/tv/?channel=tv-demo` → `已连接 · 640×480 · readyState=4 · RTT 0 ms`；`tests/test_rtc_loopback.py` 证实视频 28.75 fps + 非静音音频 | ✅ |
+| 不提前实现阶段 4/5 | `render_mode="headless"` → `not_implemented`；无 `src/pipeline` 实现、无 `RealA2FEngine` | ✅ |
+
+### 10.4 阶段 3 的 `TODO(VERIFY_ON_CLOUD)` 索引
+
+仍为 **0**：TURN/公网 ICE、WHIP 输出与 GPU 渲染相关核对项留待阶段 4/5（清单见 §4）。
+
+### 10.5 手动验收步骤
+
+见 [README.md 管线 1 手动验收](README.md)：启动服务 → `/workbench/` 确认 52/52 → 内置语音 → 开始 → `/tv/?channel=demo` → reset → 停止。

@@ -41,7 +41,7 @@ async def health(request: Request) -> JSONResponse:
         "status": "ok" if data_dir_ok else "degraded",
         "app": settings.app_name,
         "version": settings.app_version,
-        "phase": 2,
+        "phase": 3,
         "engine_type": settings.engine_type,
         "engine_fps": settings.engine_fps,
         "sample_rate": settings.default_sample_rate,
@@ -73,6 +73,8 @@ async def metrics(request: Request) -> JSONResponse:
         "data_dir": str(settings.data_dir),
     }
     payload["sessions"] = _session_snapshots(sessions)
+    payload["channels"] = request.app.state.channels.snapshot()
+    payload["rtc_peers"] = request.app.state.rtc.snapshot()
     return JSONResponse(payload)
 
 
@@ -101,7 +103,7 @@ async def info(request: Request) -> dict[str, object]:
     return {
         "app": settings.app_name,
         "version": settings.app_version,
-        "phase": 2,
+        "phase": 3,
         "engine_type": settings.engine_type,
         "engine_fps": settings.engine_fps,
         "sample_rate": settings.default_sample_rate,
@@ -111,6 +113,13 @@ async def info(request: Request) -> dict[str, object]:
         "max_sessions": settings.max_sessions,
         "render_backend": settings.render_backend,
         "demo_model": _demo_model_id(settings),
+        "relay": {
+            "max_width": settings.relay_max_width,
+            "max_height": settings.relay_max_height,
+            "max_fps": settings.relay_max_fps,
+            "video_bitrate_kbps": settings.relay_video_bitrate_kbps,
+        },
+        "ice_servers": list(settings.ice_server_list),
     }
 
 
@@ -145,6 +154,30 @@ async def inspect_model(
 async def sessions(request: Request) -> dict[str, object]:
     manager: SessionManager = request.app.state.sessions
     return {"sessions": _session_snapshots(manager)}
+
+
+@router.get("/api/channels")
+async def channels(request: Request) -> dict[str, object]:
+    registry = request.app.state.channels
+    snapshot = registry.snapshot()
+    return {
+        "channels": snapshot,
+        "queue_limits": {
+            "video": app_settings(request).rtc_video_queue_size,
+            "audio": app_settings(request).rtc_audio_queue_size,
+        },
+    }
+
+
+@router.get("/api/rtc")
+async def rtc_peers(request: Request) -> dict[str, object]:
+    hub = request.app.state.rtc
+    return {"peers": hub.snapshot()}
+
+
+def app_settings(request: Request) -> Settings:
+    settings: Settings = request.app.state.settings
+    return settings
 
 
 def _session_snapshots(manager: SessionManager) -> list[dict[str, Any]]:

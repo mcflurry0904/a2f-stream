@@ -97,6 +97,11 @@ class Settings(BaseSettings):
     rtc_video_queue_size: int = Field(default=8, ge=1, le=240)
     rtc_audio_queue_size: int = Field(default=32, ge=1, le=480)
     rtc_relay_audio_rate: int = Field(default=48000, ge=8000)
+    # CPU guard: browser frames are downscaled/decimated before relaying.
+    relay_max_width: int = Field(default=640, ge=64, le=1920)
+    relay_max_height: int = Field(default=480, ge=64, le=1080)
+    relay_max_fps: int = Field(default=30, ge=1, le=60)
+    relay_video_bitrate_kbps: int = Field(default=1200, ge=64, le=20000)
 
     # --- misc --------------------------------------------------------------
     metrics_enable_prometheus: bool = True

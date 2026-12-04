@@ -90,10 +90,15 @@ CONTRACT_MODULES: tuple[str, ...] = (
     "src.pipeline.base",
     "src.rtc",
     "src.rtc.base",
+    "src.rtc.channel",
+    "src.rtc.hub",
+    "src.rtc.relay",
+    "src.rtc.tracks",
     "src.api",
     "src.api.app",
     "src.api.audio_ws",
     "src.api.ops",
+    "src.api.rtc_ws",
     "src.main",
 )
 
@@ -474,6 +479,18 @@ def check_contracts() -> list[str]:
         errors.append("SessionContext is missing the media_channel reset hook")
     if not issubclass(MediaChannel, MediaResetter):
         errors.append("MediaChannel does not satisfy the core MediaResetter protocol")
+
+    # --- phase 3 media bus wiring ----------------------------------------
+    from src.rtc.channel import InMemoryMediaChannel
+    from src.rtc.hub import RtcHub, SignalingPeer
+
+    if not issubclass(InMemoryMediaChannel, MediaResetter):
+        errors.append("InMemoryMediaChannel does not satisfy MediaResetter")
+    for member in ("handle_offer", "add_remote_ice", "close"):
+        if not callable(getattr(SignalingPeer, member, None)):
+            errors.append(f"SignalingPeer is missing {member}()")
+    if not callable(getattr(RtcHub, "create_peer", None)):
+        errors.append("RtcHub is missing create_peer()")
 
     # --- removed conflicting setting -------------------------------------
     if hasattr(Settings, "allow_absolute_model_paths"):

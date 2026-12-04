@@ -13,7 +13,7 @@ def test_health_reports_runtime_state(client: TestClient) -> None:
     payload = response.json()
     assert payload["status"] == "ok"
     assert payload["app"] == "a2f-stream"
-    assert payload["phase"] == 2
+    assert payload["phase"] == 3
     assert payload["engine_type"] == "mock"
     assert payload["engine_fps"] == 60
     assert payload["sample_rate"] == 16000
@@ -56,11 +56,14 @@ def test_arkit_catalog(client: TestClient) -> None:
 
 def test_info_endpoint_exposes_client_defaults(client: TestClient) -> None:
     payload = client.get("/api/info").json()
-    assert payload["phase"] == 2
+    assert payload["phase"] == 3
     assert payload["engine_fps"] == 60
     assert payload["arkit_count"] == 52
     assert payload["chunk_ms"] == 20
     assert payload["render_backend"] == "mock"
+    assert payload["relay"]["max_width"] == 640
+    assert payload["relay"]["max_fps"] == 30
+    assert payload["ice_servers"] == []
 
 
 def test_model_listing_and_inspection(client: TestClient, settings) -> None:
@@ -89,9 +92,17 @@ def test_sessions_endpoint_is_empty_without_clients(client: TestClient) -> None:
     assert client.get("/api/sessions").json() == {"sessions": []}
 
 
-def test_root_endpoint_points_at_docs(client: TestClient) -> None:
-    payload = client.get("/").json()
-    assert payload["phase"] == 2
-    assert "/ws/audio" in payload["endpoints"]
-    assert "/docs" in payload["endpoints"]
-    assert "phase 3" in payload["note"]
+def test_channels_endpoint_starts_empty(client: TestClient) -> None:
+    payload = client.get("/api/channels").json()
+    assert payload["channels"] == []
+    assert payload["queue_limits"]["video"] >= 1
+
+
+def test_rtc_endpoint_starts_empty(client: TestClient) -> None:
+    assert client.get("/api/rtc").json() == {"peers": []}
+
+
+def test_root_redirects_to_workbench(client: TestClient) -> None:
+    response = client.get("/", follow_redirects=False)
+    assert response.status_code in (302, 307)
+    assert response.headers["location"] == "/workbench/"

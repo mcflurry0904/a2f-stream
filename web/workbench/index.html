@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>a2f-stream · 实验台 / Workbench</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.169.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.169.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <h1>a2f-stream <span>实验台</span></h1>
+    <nav>
+      <a class="active" href="/workbench/">实验台</a>
+      <a href="/tv/" target="_blank" rel="noopener">电视机 ↗</a>
+      <a href="/docs" target="_blank" rel="noopener">API ↗</a>
+    </nav>
+    <div class="pill" id="enginePill">engine: …</div>
+  </header>
+
+  <main class="layout">
+    <section class="panel">
+      <h2>1 · 模型</h2>
+      <label class="field">
+        <span>服务器模型（assets/models）</span>
+        <select id="modelSelect"><option value="">— 选择 —</option></select>
+      </label>
+      <label class="field">
+        <span>或上传本地 .glb</span>
+        <input id="modelFile" type="file" accept=".glb,model/gltf-binary" />
+      </label>
+      <div id="modelInfo" class="hint">未加载模型</div>
+      <div id="modelWarning" class="warning hidden"></div>
+
+      <h2>2 · 音频</h2>
+      <label class="field">
+        <span>本地音频（.wav / .mp3）</span>
+        <input id="audioFile" type="file" accept=".wav,.mp3,audio/*" />
+      </label>
+      <button id="demoAudioBtn" class="ghost" type="button">使用内置测试语音</button>
+      <div id="audioInfo" class="hint">未加载音频</div>
+
+      <h2>3 · 推流</h2>
+      <label class="field">
+        <span>频道号（/tv 订阅用）</span>
+        <input id="channelInput" type="text" placeholder="自动生成" maxlength="64" />
+      </label>
+      <label class="check">
+        <input id="monitorCheck" type="checkbox" />
+        <span>本机监听音频</span>
+      </label>
+      <div class="actions">
+        <button id="startBtn" type="button" class="primary">开始</button>
+        <button id="stopBtn" type="button" disabled>停止</button>
+        <button id="resetBtn" type="button" class="ghost" disabled>打断 reset</button>
+      </div>
+      <div class="stats">
+        <div><label>状态</label><strong id="stateText">空闲</strong></div>
+        <div><label>Blendshape</label><strong id="blendFps">0.0 fps</strong></div>
+        <div><label>帧序号</label><strong id="seqText">—</strong></div>
+        <div><label>频道</label><strong id="channelText">—</strong></div>
+      </div>
+      <div class="tvLink hidden" id="tvLinkRow">
+        <a id="tvLink" href="/tv/" target="_blank" rel="noopener">在电视机中打开 ↗</a>
+      </div>
+    </section>
+
+    <section class="stage">
+      <canvas id="avatarCanvas" width="640" height="480"></canvas>
+      <div class="stageBadge" id="stageBadge">640×480 · 30 fps capture</div>
+      <pre id="log" class="log" aria-live="polite"></pre>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

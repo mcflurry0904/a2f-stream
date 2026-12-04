@@ -29,6 +29,7 @@ from src.core.session_manager import (
 )
 from src.engine.base import EngineError, EngineStartRequest, EngineUnavailableError
 from src.engine.factory import create_engine
+from src.rtc.channel import InMemoryChannelRegistry
 from src.schemas.protocol import (
     BlendshapeFrame,
     EndCommand,
@@ -95,6 +96,7 @@ async def _build_session(
     settings: Settings,
     sessions: SessionManager,
     executor: MediaExecutor,
+    channels: InMemoryChannelRegistry,
 ) -> SessionContext:
     if start.render_mode not in SUPPORTED_RENDER_MODES:
         raise ProtocolError(
@@ -111,9 +113,10 @@ async def _build_session(
         if model_path is None:  # pragma: no cover - resolve returns None only for empty ids
             raise ProtocolError(ErrorCode.MODEL_NOT_FOUND, "model not found")
 
+    channel_id = start.publish_channel or start.session_id
     session = SessionContext(
         session_id=start.session_id,
-        channel=start.publish_channel or start.session_id,
+        channel=channel_id,
         sample_rate=start.sample_rate,
         channels=start.channels,
         render_mode=start.render_mode,
@@ -122,6 +125,9 @@ async def _build_session(
         model_path=model_path,
         emotion_params=dict(start.emotion_params),
     )
+    # Pipeline 1 publishes from the browser; binding the channel here lets a
+    # barge-in clear subscriber queues through SessionContext (invariant I1).
+    session.media_channel = channels.get_or_create(channel_id, "pending")
     try:
         await sessions.register(session)
     except (DuplicateSessionError, SessionLimitError) as exc:
@@ -299,6 +305,7 @@ async def audio_websocket(ws: WebSocket) -> None:
     settings: Settings = app.state.settings
     metrics: MetricsRegistry = app.state.metrics
     sessions: SessionManager = app.state.sessions
+    channels: InMemoryChannelRegistry = app.state.channels
     executor: MediaExecutor = app.state.executor
 
     await ws.accept()
@@ -309,7 +316,7 @@ async def audio_websocket(ws: WebSocket) -> None:
     metrics.add_gauge("ws_audio_active", 1.0)
     try:
         start = await _receive_start(ws, settings.ws_start_timeout_s)
-        session = await _build_session(start, settings, sessions, executor)
+        session = await _build_session(start, settings, sessions, executor, channels)
 
         found: list[str] = []
         missing: list[str] = []
@@ -378,7 +385,10 @@ async def audio_websocket(ws: WebSocket) -> None:
             await asyncio.gather(sender_task, return_exceptions=True)
         if session is not None:
             await sessions.unregister(session.session_id)
+            channel = channels.get(session.channel)
             await session.aclose()
+            if channel is not None:
+                app.state.rtc.notify_channel_state(channel)
 
 
 async def _close_quietly(ws: WebSocket, code: int) -> None:

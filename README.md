@@ -11,13 +11,13 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | 阶段 1 | 架构设计、协议契约与接口定义 | ✅ 已通过评审 |
-| 阶段 2 | 后端核心引擎 + Mock 闭环 + 单元测试 | ✅ **已完成，等待验收** |
-| 阶段 3 | 管线 1 闭环（`/workbench` + `/tv` + WebRTC 信令） | ⬜ 未开始 |
+| 阶段 2 | 后端核心引擎 + Mock 闭环 + 单元测试 | ✅ 已通过评审 |
+| 阶段 3 | 管线 1 闭环（`/workbench` + `/tv` + WebRTC 信令） | ✅ **已完成，等待验收** |
 | 阶段 4 | 管线 2 闭环（无头渲染 + 音画合流推流） | ⬜ 未开始 |
 | 阶段 5 | AutoDL 真实引擎封装 + 部署脚本 + Review 文档 | ⬜ 未开始 |
 
-> 阶段 2 交付：`configs/`、`schemas/`、`src/core/`、`MockA2FEngine`、`/ws/audio` 服务、`/health`、`/metrics`、`tests/unit/`、`tests/test_stream_client.py`。
-> 阶段 3 的前端页面与 WebRTC 信令**尚未实现**（`/ws/rtc` 返回 404，`/workbench`、`/tv` 未挂载）。
+> 阶段 3 交付：`src/rtc/`（MediaChannel / Tracks / Relay / SignalingHub）、`/ws/rtc`、静态托管、`scripts/make_demo_glb.py` 与 `web/{workbench,tv,shared}`。
+> 阶段 4 的无头渲染管线与阶段 5 的 `RealA2FEngine` **尚未实现**：`render_mode="headless"` 仍返回 `not_implemented`。
 
 ---
 
@@ -47,13 +47,19 @@
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 
-# 1) 单元测试（阶段 2 验收项）
+# 1) 单元测试（阶段 2/3 验收项）
 .venv\Scripts\python.exe -m pytest tests\unit\
 
 # 2) 实时推流压测：自动拉起服务端，实测 TTFT / FPS / reset 延迟 / health / metrics
 .venv\Scripts\python.exe tests\test_stream_client.py
 
-# 3) 架构与编码自检、严格类型检查
+# 3) WebRTC 闭环：真实 aiortc publisher/subscriber 验证中继与 /tv 订阅链路
+.venv\Scripts\python.exe tests\test_rtc_loopback.py
+
+# 4) 重新生成示例模型（52 ARKit morph targets）
+.venv\Scripts\python.exe scripts\make_demo_glb.py
+
+# 5) 架构与编码自检、严格类型检查
 .venv\Scripts\python.exe scripts\check_phase1.py
 .venv\Scripts\python.exe -m mypy
 ```
@@ -69,7 +75,7 @@ python scripts/check_phase1.py
 mypy
 ```
 
-手动启动服务（阶段 2 提供 `/health`、`/metrics`、`/ws/audio`）：
+手动启动服务（阶段 2/3 提供 `/health`、`/metrics`、`/ws/audio`、`/ws/rtc` 与两个前端页面）：
 
 ```powershell
 .venv\Scripts\python.exe -m src.main
@@ -78,7 +84,25 @@ curl.exe http://127.0.0.1:6006/health
 curl.exe http://127.0.0.1:6006/metrics
 ```
 
-> 阶段 2 尚未提供 `/ws/rtc`、`/workbench`、`/tv`（阶段 3 交付）。
+---
+
+## 管线 1 手动验收（阶段 3）
+
+1. 启动服务后打开 <http://localhost:6006/workbench/>。
+2. 左侧「服务器模型」默认选中 `arkit_demo.glb`，画布应立即显示头部模型，并提示 `mesh=1 · morph targets=52 · ARKit=52/52`。
+   - 若换成本地 `.glb`，缺失 ARKit 权重时会显示黄色告警列表且页面不崩溃。
+3. 点击「使用内置测试语音」（或上传 `.wav` / `.mp3`），状态显示 `4.00 s · 16 kHz mono s16`。
+4. 填写频道号（如 `demo`，留空则自动生成），点击「开始」：
+   - 状态变为「推流中」，`Blendshape` 应稳定在 ~60 fps，`帧序号` 持续递增；
+   - 日志出现 `WebRTC(connected)`；
+   - 页面出现「在电视机中打开 ↗」链接。
+5. 新开 <http://localhost:6006/tv/?channel=demo>（或点上面的链接）：
+   - 右上角角标显示 `已连接 · 640×480 · xx fps · RTT x ms`；
+   - 可看到模型口型随音频开合；点击「取消静音」可听到声音。
+6. 回到实验台点击「打断 reset」：日志出现 `reset 完成，epoch=1`，表情立即归位，`帧序号` 从 0 重新计数。
+7. 点击「停止」，`/tv` 角标变为 `已断开`；`curl /api/sessions` 与 `/api/rtc` 应为空（无泄漏）。
+
+> 说明：`/workbench` 以 640×480@30fps 采集，服务端中继默认再限制到 640×480@30fps（`RELAY_MAX_*`），避免纯 CPU 机器被高分辨率转码跑满。
 
 预期输出：
 

@@ -39,7 +39,6 @@
 | `GET /api/sessions` | HTTP | 活跃会话快照 | 2 |
 | `GET /api/channels` | HTTP | 频道快照（订阅数、队列丢弃等） | 3 |
 | `GET /api/rtc` | HTTP | PeerConnection 快照 | 3 |
-
 ---
 
 ## 3. `WS /ws/audio`
@@ -273,6 +272,14 @@ sequenceDiagram
 1. 客户端必须在收到 `answer` 且 `setRemoteDescription` 完成后才能应用服务端 ICE；服务端会缓存 answer 之前的候选并在 answer 之后按序发送。
 2. 服务端收到早于 `offer` 的客户端候选时直接忽略；客户端应在 `setLocalDescription` 后立即开始发送候选。
 3. 本地/局域网无需 STUN；跨 NAT 通过 `ICE_SERVERS` 配置 STUN/TURN（阶段 5 验证 TURN）。
+
+### 4.7 阶段 3 实现说明
+
+- **中继开销控制**：浏览器画面先按 `RELAY_MAX_WIDTH`/`RELAY_MAX_HEIGHT`（默认 640×480）等比缩放，再用漏桶限速到 `RELAY_MAX_FPS`（默认 30），避免纯 CPU 机器被 720p/60fps 转码跑满。
+- **单发布者**：同一频道出现新 publisher 时，旧连接收到 `error(replaced)` 并被关闭。
+- **零订阅仍可推流**：发布者不要求有订阅者；`/tv` 可随时加入。
+- **频道清扫**：无发布者且无订阅者超过 60 s 的频道由后台任务回收。
+- **重置联动**：`/ws/audio` 的 `reset` 会通过 `SessionContext.media_channel` 触发 `MediaChannel.reset_media(epoch)`，清空订阅者队列中旧 epoch 的音视频包。
 
 ---
 

@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>a2f-stream · 电视机 / TV</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="tv">
+    <video id="screen" playsinline autoplay muted></video>
+    <div class="badge" id="badge">
+      <span class="dot" id="dot"></span>
+      <span id="statusText">未连接</span>
+      <span class="sep">·</span>
+      <span id="resolutionText">—</span>
+      <span class="sep">·</span>
+      <span id="fpsText">0 fps</span>
+      <span class="sep">·</span>
+      <span id="rttText">RTT —</span>
+    </div>
+
+    <div class="controls" id="controls">
+      <label>
+        <span>频道</span>
+        <input id="channelInput" type="text" placeholder="频道号" maxlength="64" autocomplete="off" />
+      </label>
+      <button id="connectBtn" class="primary" type="button">连接</button>
+      <button id="disconnectBtn" type="button" disabled>断开</button>
+      <button id="playBtn" type="button" disabled>播放</button>
+      <button id="muteBtn" type="button" disabled>取消静音</button>
+      <button id="fullscreenBtn" type="button" disabled>全屏</button>
+    </div>
+
+    <div class="empty" id="emptyHint">
+      <h1>a2f-stream</h1>
+      <p>输入 <code>/workbench</code> 页面显示的频道号，或直接带上 <code>?channel=…</code> 打开本页。</p>
+    </div>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

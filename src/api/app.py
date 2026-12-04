@@ -1,8 +1,4 @@
-"""FastAPI application factory.
-
-Phase 2 mounts only the operations endpoints and ``/ws/audio``. Static frontends
-(``/workbench``, ``/tv``) and the ``/ws/rtc`` signaling endpoint arrive in phase 3.
-"""
+"""FastAPI application factory, static hosting and lifespan wiring."""
 
 from __future__ import annotations
 
@@ -13,10 +9,11 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
 
-from configs.settings import Settings, get_settings
-from src.api import audio_ws, ops
+from configs.settings import PROJECT_ROOT, Settings, get_settings
+from src.api import audio_ws, ops, rtc_ws
 from src.core.clock import (
     disable_high_resolution_timer,
     enable_high_resolution_timer,
@@ -25,10 +22,15 @@ from src.core.clock import (
 from src.core.executor import MediaExecutor
 from src.core.metrics import MetricsRegistry
 from src.core.session_manager import SessionManager
+from src.rtc.channel import InMemoryChannelRegistry
+from src.rtc.hub import RtcHub
 
 logger = logging.getLogger("a2f.app")
 
+WEB_ROOT = PROJECT_ROOT / "web"
+ASSETS_ROOT = PROJECT_ROOT / "assets"
 _SWEEP_INTERVAL_S = 10.0
+_CHANNEL_SWEEP_IDLE_S = 60.0
 
 
 @asynccontextmanager
@@ -37,10 +39,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings.ensure_directories()
     sweeper = asyncio.create_task(_background_sweeper(app), name="a2f-sweeper")
     logger.info(
-        "a2f-stream phase 2 started engine=%s fps=%s data_dir=%s",
+        "a2f-stream started engine=%s fps=%s web=%s",
         settings.engine_type,
         settings.engine_fps,
-        settings.data_dir,
+        WEB_ROOT.is_dir(),
     )
     try:
         yield
@@ -48,7 +50,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         sweeper.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await sweeper
+        await app.state.rtc.aclose()
         await app.state.sessions.close_all()
+        app.state.channels.close_all()
         app.state.executor.shutdown(wait=False)
         disable_high_resolution_timer()
         logger.info("a2f-stream stopped")
@@ -63,6 +67,9 @@ async def _background_sweeper(app: FastAPI) -> None:
             reaped = await sessions.reap_idle(settings.session_idle_timeout_s)
             if reaped:
                 logger.info("reaped idle sessions: %s", reaped)
+            removed = app.state.channels.sweep(idle_seconds=_CHANNEL_SWEEP_IDLE_S)
+            if removed:
+                logger.info("removed idle channels: %s", removed)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # pragma: no cover - defensive
@@ -78,33 +85,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        description="Audio2Face blendshape streaming service (phase 2)",
+        description="Audio2Face blendshape streaming service (phase 3)",
         lifespan=lifespan,
     )
+    channels = InMemoryChannelRegistry(settings)
     app.state.settings = settings
     app.state.metrics = metrics
     app.state.executor = MediaExecutor(prefix="a2f-worker")
     app.state.sessions = SessionManager(settings.max_sessions, metrics)
+    app.state.channels = channels
+    app.state.rtc = RtcHub(settings, metrics, channels)
     app.state.started_at = now_s()
-    for gauge in ("ws_audio_active", "sessions_active"):
+    for gauge in (
+        "ws_audio_active",
+        "sessions_active",
+        "rtc_ws_active",
+        "rtc_peers_active",
+        "rtc_publishers_active",
+        "rtc_subscribers_active",
+    ):
         metrics.set_gauge(gauge, 0.0)
 
     app.include_router(ops.router)
     app.include_router(audio_ws.router)
+    app.include_router(rtc_ws.router)
 
     @app.get("/", include_in_schema=False)
-    async def index() -> JSONResponse:
-        return JSONResponse(
-            {
-                "app": settings.app_name,
-                "version": settings.app_version,
-                "phase": 2,
-                "endpoints": ["/health", "/metrics", "/ws/audio", "/docs"],
-                "note": "web clients (/workbench, /tv) and /ws/rtc arrive in phase 3",
-            }
-        )
+    async def index() -> RedirectResponse:
+        return RedirectResponse(url="/workbench/")
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(status_code=204)
+
+    _mount_static(app)
     return app
+
+
+def _mount_static(app: FastAPI) -> None:
+    for name, directory, mount_path in (
+        ("workbench", WEB_ROOT / "workbench", "/workbench"),
+        ("tv", WEB_ROOT / "tv", "/tv"),
+        ("shared", WEB_ROOT / "shared", "/shared"),
+        ("assets", ASSETS_ROOT, "/assets"),
+    ):
+        if directory.is_dir():
+            app.mount(
+                mount_path, StaticFiles(directory=str(directory), html=True), name=name
+            )
+        else:  # pragma: no cover - packaging mistake
+            logger.warning("static directory missing: %s", directory)
 
 
 def _configure_logging(settings: Settings) -> None:

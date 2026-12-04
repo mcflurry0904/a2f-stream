@@ -84,18 +84,19 @@ a2f-stream/
     └── models/                    # 阶段 3：示例 ARKit .glb
 ```
 
-### 2.2 实现文件（✅ = 阶段 2 已交付，其余为后续阶段计划）
+### 2.2 实现文件（✅ = 已交付，其余为后续阶段计划）
 
 > 当前仓库结构 = §2.1 的契约文件 + 本节所有标记 ✅ 的实现文件。
+> 阶段 3 已交付 `src/rtc/*`、`/ws/rtc`、静态托管、示例 `.glb` 与 `web/*`；阶段 4/5 仍未开始。
 
 ```text
 src/
 ├── main.py                        # uvicorn 入口 ✅ 阶段 2
 ├── api/
-│   ├── app.py                     # create_app / lifespan ✅ 阶段 2（静态托管留待阶段 3）
-│   ├── audio_ws.py                # /ws/audio ✅ 阶段 2
-│   ├── rtc_ws.py                  # /ws/rtc（阶段 3）
-│   └── ops.py                     # /health /metrics /api/* ✅ 阶段 2
+│   ├── app.py                     # create_app / lifespan / 静态托管 ✅ 阶段 2–3
+│   ├── audio_ws.py                # /ws/audio ✅ 阶段 2（阶段 3 接入 MediaChannel）
+│   ├── rtc_ws.py                  # /ws/rtc ✅ 阶段 3
+│   └── ops.py                     # /health /metrics /api/* ✅ 阶段 2–3
 ├── core/
 │   ├── audio.py                   # AudioChunker / AudioRingBuffer / 重采样 ✅ 阶段 2
 │   ├── clock.py                   # MediaClock / PTS ✅ 阶段 2
@@ -114,25 +115,29 @@ src/
 │   ├── renderer_mock.py           # MockRenderer：Pillow 风格化 2D，仅本地/CI 冒烟
 │   ├── publisher.py               # WebRTCStreamPublisher / RTMP 预留（阶段 4）
 │   └── ...
-├── rtc/
-│   ├── channel.py                 # MediaChannel 实现（阶段 3）
-│   ├── tracks.py                  # ChannelVideoTrack / ChannelAudioTrack（阶段 3）
-│   ├── relay.py                   # 浏览器推流 -> 频道（阶段 3）
-│   └── hub.py                     # aiortc PeerConnection / 信令（阶段 3）
+├── rtc/                           # ✅ 阶段 3
+│   ├── channel.py                 # BoundedBroadcaster / InMemoryMediaChannel / Registry
+│   ├── tracks.py                  # ChannelVideoTrack / ChannelAudioTrack
+│   ├── relay.py                   # 浏览器推流 -> 频道（限帧 + 降分辨率）
+│   └── hub.py                     # aiortc PeerConnection / 信令
 web/
-├── workbench/index.html|app.js|styles.css      # 阶段 3
-├── tv/index.html|app.js|styles.css             # 阶段 3
-└── shared/signaling.js                         # 阶段 3
+├── shared/                        # ✅ 阶段 3：可复用内核（阶段 4 HeadlessBrowserRenderer 复用）
+│   ├── arkit.js                   # 52 名称 + 容错匹配
+│   ├── avatar.js                  # Three.js 场景 / glTF 加载 / 权重驱动
+│   └── signaling.js               # /ws/rtc 客户端（publisher / subscriber）
+├── workbench/index.html|app.js|styles.css      # ✅ 阶段 3
+└── tv/index.html|app.js|styles.css             # ✅ 阶段 3
 scripts/
-├── check_phase1.py                # 架构/编码/契约自检 ✅ 阶段 1–2
+├── check_phase1.py                # 架构/编码/契约自检 ✅
+├── make_demo_glb.py               # ✅ 阶段 3（生成 52 morph target 的示例模型）
 ├── check_autodl_env.py            # 阶段 5
-├── setup_autodl.sh                # 阶段 5
-└── make_demo_glb.py               # 阶段 3（生成 52 morph target 的示例模型）
+└── setup_autodl.sh                # 阶段 5
 tests/
-├── unit/                          # 契约 + 阶段 2 单元测试 ✅
+├── unit/                          # 契约 + 阶段 2/3 单元测试 ✅
 ├── test_stream_client.py          # 阶段 2 压测脚本（TTFT / FPS / reset 延迟）✅
+├── test_rtc_loopback.py           # 阶段 3 WebRTC 闭环脚本 ✅
 └── test_headless_pipeline.py      # 阶段 4 端到端脚本
-assets/models/arkit_demo.glb       # 阶段 3 示例资产
+assets/models/arkit_demo.glb       # ✅ 阶段 3 示例资产（52 ARKit targets）
 ```
 
 ---
