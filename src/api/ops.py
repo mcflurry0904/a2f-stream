@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from configs.arkit import ARKIT_BLENDSHAPE_COUNT, ARKIT_BLENDSHAPE_NAMES
 from configs.settings import Settings
@@ -41,7 +41,7 @@ async def health(request: Request) -> JSONResponse:
         "status": "ok" if data_dir_ok else "degraded",
         "app": settings.app_name,
         "version": settings.app_version,
-        "phase": 3,
+        "phase": 4,
         "engine_type": settings.engine_type,
         "engine_fps": settings.engine_fps,
         "sample_rate": settings.default_sample_rate,
@@ -103,7 +103,7 @@ async def info(request: Request) -> dict[str, object]:
     return {
         "app": settings.app_name,
         "version": settings.app_version,
-        "phase": 3,
+        "phase": 4,
         "engine_type": settings.engine_type,
         "engine_fps": settings.engine_fps,
         "sample_rate": settings.default_sample_rate,
@@ -112,6 +112,14 @@ async def info(request: Request) -> dict[str, object]:
         "arkit_count": ARKIT_BLENDSHAPE_COUNT,
         "max_sessions": settings.max_sessions,
         "render_backend": settings.render_backend,
+        "render": {
+            "backend": settings.render_backend,
+            "width": settings.render_width,
+            "height": settings.render_height,
+            "fps": settings.render_fps,
+            "when_idle": settings.render_when_idle,
+            "browser_channel": settings.render_browser_channel,
+        },
         "demo_model": _demo_model_id(settings),
         "relay": {
             "max_width": settings.relay_max_width,
@@ -148,6 +156,21 @@ async def inspect_model(
     payload: dict[str, object] = dict(info.as_dict())
     payload["model_id"] = model_id
     return payload
+
+
+@router.get("/api/models/file/{model_id:path}")
+async def model_file(request: Request, model_id: str) -> FileResponse:
+    """Serve a sandboxed `.glb` so the headless renderer can load it same-origin."""
+    settings = _settings(request)
+    try:
+        path = resolve_model_path(model_id, settings)
+    except ModelError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if path is None:
+        raise HTTPException(status_code=404, detail="model not found")
+    return FileResponse(
+        path, media_type="model/gltf-binary", filename=path.name
+    )
 
 
 @router.get("/api/sessions")

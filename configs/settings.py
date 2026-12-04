@@ -90,6 +90,19 @@ class Settings(BaseSettings):
     render_fps: int = Field(default=30, ge=1, le=120)
     render_when_idle: bool = False
     render_nav_timeout_ms: int = Field(default=15000, ge=1000, le=120000)
+    # Playwright browser channel: "chromium" uses the full browser (GPU/SwiftShader
+    # ANGLE), "" falls back to the bundled headless shell.
+    render_browser_channel: str = "chromium"
+    render_warmup_timeout_ms: int = Field(default=30000, ge=1000, le=180000)
+    render_capture_timeout_ms: int = Field(default=5000, ge=200, le=60000)
+    # Optional explicit origin for the headless page; empty = use the Host header
+    # of the /ws/audio request (correct behind any port binding).
+    render_public_base_url: str = ""
+    # Injected into the Chromium command line so operators/tests can prove that no
+    # renderer process survives a client disconnect.
+    render_process_marker: str = ""
+    headless_audio_buffer_s: float = Field(default=3.0, gt=0.0, le=30.0)
+    headless_audio_frame_ms: int = Field(default=20, ge=5, le=100)
 
     # --- webrtc ------------------------------------------------------------
     ice_servers: str = ""

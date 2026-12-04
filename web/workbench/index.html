@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>a2f-stream · 实验台 / Workbench</title>
+  <title>a2f-stream · 实验台</title>
+  <link rel="stylesheet" href="/shared/theme.css" />
   <link rel="stylesheet" href="./styles.css" />
   <script type="importmap">
   {
@@ -17,12 +18,12 @@
 <body>
   <header class="topbar">
     <h1>a2f-stream <span>实验台</span></h1>
+    <span class="engine" id="enginePill">engine: …</span>
     <nav>
       <a class="active" href="/workbench/">实验台</a>
-      <a href="/tv/" target="_blank" rel="noopener">电视机 ↗</a>
-      <a href="/docs" target="_blank" rel="noopener">API ↗</a>
+      <a href="/tv/" target="_blank" rel="noopener">电视机</a>
+      <a href="/docs" target="_blank" rel="noopener">API</a>
     </nav>
-    <div class="pill" id="enginePill">engine: …</div>
   </header>
 
   <main class="layout">
@@ -37,14 +38,14 @@
         <input id="modelFile" type="file" accept=".glb,model/gltf-binary" />
       </label>
       <div id="modelInfo" class="hint">未加载模型</div>
-      <div id="modelWarning" class="warning hidden"></div>
+      <div id="modelWarning" class="note hidden"></div>
 
       <h2>2 · 音频</h2>
       <label class="field">
         <span>本地音频（.wav / .mp3）</span>
         <input id="audioFile" type="file" accept=".wav,.mp3,audio/*" />
       </label>
-      <button id="demoAudioBtn" class="ghost" type="button">使用内置测试语音</button>
+      <button id="demoAudioBtn" type="button">使用内置测试语音</button>
       <div id="audioInfo" class="hint">未加载音频</div>
 
       <h2>3 · 推流</h2>
@@ -59,7 +60,7 @@
       <div class="actions">
         <button id="startBtn" type="button" class="primary">开始</button>
         <button id="stopBtn" type="button" disabled>停止</button>
-        <button id="resetBtn" type="button" class="ghost" disabled>打断 reset</button>
+        <button id="resetBtn" type="button" class="danger" disabled>打断</button>
       </div>
       <div class="stats">
         <div><label>状态</label><strong id="stateText">空闲</strong></div>
@@ -68,13 +69,13 @@
         <div><label>频道</label><strong id="channelText">—</strong></div>
       </div>
       <div class="tvLink hidden" id="tvLinkRow">
-        <a id="tvLink" href="/tv/" target="_blank" rel="noopener">在电视机中打开 ↗</a>
+        <a id="tvLink" href="/tv/" target="_blank" rel="noopener">在电视机中打开</a>
       </div>
     </section>
 
     <section class="stage">
       <canvas id="avatarCanvas" width="640" height="480"></canvas>
-      <div class="stageBadge" id="stageBadge">640×480 · 30 fps capture</div>
+      <div class="stageBadge" id="stageBadge">640×480 · 30 fps</div>
       <pre id="log" class="log" aria-live="polite"></pre>
     </section>
   </main>

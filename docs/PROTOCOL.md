@@ -69,9 +69,12 @@
 
 > `render_mode="headless"` 时 `model_id` 必填（服务端返回 `error(model_required)`）。
 >
-> **阶段 2 行为**：仅支持 `render_mode="none"`；`render_mode="headless"` 返回
-> `error(not_implemented)`，待阶段 4 无头管线交付后启用。`model_id` 可选，若提供则
-> 服务端在 `started` 中回填 `morph_targets_found/missing`。
+> **阶段 4 行为**：`render_mode="none"` 与 `render_mode="headless"` 都已启用。
+> - `none`：管线 1，浏览器自渲染，服务端只回推 blendshape。
+> - `headless`：管线 2，服务端用 `RENDER_BACKEND` 指定的渲染器把 `.glb` 渲成视频帧，
+>   与 48 kHz 音频按同一 `t0` 合流后发布到 `publish_channel`，`/tv` 直接订阅即可播放；
+>   `started` 会在渲染器预热（Playwright 启动 + 模型绑定，约 1~2 s）完成后才返回。
+> - `model_id` 始终可选（`none` 模式下仅用于回填 `morph_targets_found/missing`）。
 
 ```json
 {"type":"start","session_id":"demo-001","sample_rate":16000,"channels":1,
@@ -299,7 +302,7 @@ sequenceDiagram
 | `frame_too_large` | 二进制包超过 1MiB | 减小包长 |
 | `bad_message` | 控制帧 JSON/字段非法 | 修正 |
 | `already_started` | 同一 socket 重复 `start` | 复用会话或新建连接 |
-| `not_implemented` | 使用了当前阶段尚未交付的能力（如阶段 2 的 `render_mode=headless`） | 按阶段说明调整请求 |
+| `not_implemented` | 使用了当前阶段尚未交付的能力（如 `RENDER_BACKEND=offscreen`，阶段 5 交付） | 改用 `mock` / `browser` 或等待阶段说明 |
 | `internal_error` | 未捕获异常 | 服务端日志定位 |
 | `bad_signaling` | 信令 JSON 非法 | 修正 |
 | `role_mismatch` / `channel_mismatch` | offer 与连接参数不一致 | 保持三者一致 |

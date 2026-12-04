@@ -18,8 +18,15 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { ARKIT_52, matchArkitTarget } from './arkit.js';
 
 const DEFAULT_SIZE = { width: 640, height: 480 };
+const STAGE_BACKGROUND = 0xf3f4f6;
 
-export function createAvatar({ canvas, width = DEFAULT_SIZE.width, height = DEFAULT_SIZE.height, interactive = true } = {}) {
+export function createAvatar({
+  canvas,
+  width = DEFAULT_SIZE.width,
+  height = DEFAULT_SIZE.height,
+  interactive = true,
+  autoStart = true,
+} = {}) {
   if (!canvas) throw new Error('createAvatar requires a canvas');
 
   const renderer = new THREE.WebGLRenderer({
@@ -33,18 +40,23 @@ export function createAvatar({ canvas, width = DEFAULT_SIZE.width, height = DEFA
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x0b0f16);
+  // Light studio backdrop so the stage blends into the white page chrome and
+  // the headless renderer produces the same look as the workbench.
+  scene.background = new THREE.Color(STAGE_BACKGROUND);
 
   const camera = new THREE.PerspectiveCamera(28, width / height, 0.01, 50);
   camera.position.set(0, 0.03, 1.45);
 
-  scene.add(new THREE.HemisphereLight(0xdfe9ff, 0x14181f, 1.15));
-  const key = new THREE.DirectionalLight(0xffffff, 2.1);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0xe5e7eb, 1.6));
+  const key = new THREE.DirectionalLight(0xffffff, 1.9);
   key.position.set(0.7, 0.9, 1.4);
   scene.add(key);
-  const rim = new THREE.DirectionalLight(0x6ea8ff, 0.9);
+  const rim = new THREE.DirectionalLight(0xffffff, 0.6);
   rim.position.set(-0.9, 0.2, -1.1);
   scene.add(rim);
+  const fill = new THREE.DirectionalLight(0xffffff, 0.45);
+  fill.position.set(0, -0.4, 1.0);
+  scene.add(fill);
 
   const controls = interactive ? new OrbitControls(camera, canvas) : null;
   if (controls) {
@@ -255,7 +267,7 @@ export function createAvatar({ canvas, width = DEFAULT_SIZE.width, height = DEFA
 
   // Draw a first frame so captureStream() never sees a blank canvas.
   renderOnce(0);
-  start();
+  if (autoStart) start();
 
   return {
     canvas,

@@ -75,7 +75,7 @@ function log(message, level = 'info') {
 function setState(text, tone = 'idle') {
   el.stateText.textContent = text;
   el.stateText.style.color =
-    tone === 'live' ? 'var(--accent-2)' : tone === 'error' ? 'var(--danger)' : 'var(--text)';
+    tone === 'live' ? 'var(--text)' : tone === 'error' ? 'var(--danger)' : 'var(--text-muted)';
 }
 
 function setModelInfo(info) {
@@ -375,7 +375,7 @@ async function start() {
       ...canvasStream.getVideoTracks(),
       ...destination.stream.getAudioTracks(),
     ]);
-    el.stageBadge.textContent = `${CANVAS_SIZE.width}×${CANVAS_SIZE.height} · ${CAPTURE_FPS} fps capture`;
+    el.stageBadge.textContent = `${CANVAS_SIZE.width}×${CANVAS_SIZE.height} · ${CAPTURE_FPS} fps`;
 
     state.publisher = await startPublisher({
       channel,
@@ -464,7 +464,7 @@ window.addEventListener('beforeunload', () => {
   try {
     const info = await fetch('/api/info').then((r) => r.json());
     el.enginePill.textContent = `engine: ${info.engine_type} · ${info.engine_fps} fps`;
-    el.stageBadge.textContent = `${CANVAS_SIZE.width}×${CANVAS_SIZE.height} · ${CAPTURE_FPS} fps capture`;
+    el.stageBadge.textContent = `${CANVAS_SIZE.width}×${CANVAS_SIZE.height} · ${CAPTURE_FPS} fps`;
   } catch (error) {
     log(`/api/info 不可用：${error.message}`, 'warn');
   }

@@ -87,16 +87,17 @@ a2f-stream/
 ### 2.2 实现文件（✅ = 已交付，其余为后续阶段计划）
 
 > 当前仓库结构 = §2.1 的契约文件 + 本节所有标记 ✅ 的实现文件。
-> 阶段 3 已交付 `src/rtc/*`、`/ws/rtc`、静态托管、示例 `.glb` 与 `web/*`；阶段 4/5 仍未开始。
+> 阶段 4 已交付 `src/pipeline/*`（无头渲染 + 音画合流 + 频道发布）、`web/headless/` 与
+> `tests/test_headless_pipeline.py`；阶段 5（真实引擎 + AutoDL 脚本）仍未开始。
 
 ```text
 src/
 ├── main.py                        # uvicorn 入口 ✅ 阶段 2
 ├── api/
-│   ├── app.py                     # create_app / lifespan / 静态托管 ✅ 阶段 2–3
-│   ├── audio_ws.py                # /ws/audio ✅ 阶段 2（阶段 3 接入 MediaChannel）
+│   ├── app.py                     # create_app / lifespan / 静态托管 ✅ 阶段 2–4
+│   ├── audio_ws.py                # /ws/audio ✅ 阶段 2–4（render_mode=headless）
 │   ├── rtc_ws.py                  # /ws/rtc ✅ 阶段 3
-│   └── ops.py                     # /health /metrics /api/* ✅ 阶段 2–3
+│   └── ops.py                     # /health /metrics /api/* ✅ 阶段 2–4
 ├── core/
 │   ├── audio.py                   # AudioChunker / AudioRingBuffer / 重采样 ✅ 阶段 2
 │   ├── clock.py                   # MediaClock / PTS ✅ 阶段 2
@@ -109,12 +110,11 @@ src/
 │   ├── mock.py                    # MockA2FEngine ✅ 阶段 2
 │   ├── real.py                    # RealA2FEngine（阶段 5，延迟导入）
 │   └── factory.py                 # ENGINE_TYPE 选择 ✅ 阶段 2
-├── pipeline/
-│   ├── headless.py                # HeadlessPipeline 编排（阶段 4）
-│   ├── renderer_browser.py        # HeadlessBrowserRenderer：Playwright + Chromium + Three.js（阶段 4 主方案）
-│   ├── renderer_mock.py           # MockRenderer：Pillow 风格化 2D，仅本地/CI 冒烟
-│   ├── publisher.py               # WebRTCStreamPublisher / RTMP 预留（阶段 4）
-│   └── ...
+├── pipeline/                      # ✅ 阶段 4
+│   ├── headless.py                # HeadlessPipeline：视频/音频双环，共享 t0
+│   ├── renderer.py                # HeadlessBrowserRenderer（主方案）+ MockRenderer（CI）+ 工厂
+│   ├── publisher.py               # WebRTCStreamPublisher（发布进 MediaChannel）
+│   └── base.py                    # 阶段 1 契约（RenderFrame / BaseRenderer / ...）
 ├── rtc/                           # ✅ 阶段 3
 │   ├── channel.py                 # BoundedBroadcaster / InMemoryMediaChannel / Registry
 │   ├── tracks.py                  # ChannelVideoTrack / ChannelAudioTrack
@@ -125,8 +125,10 @@ web/
 │   ├── arkit.js                   # 52 名称 + 容错匹配
 │   ├── avatar.js                  # Three.js 场景 / glTF 加载 / 权重驱动
 │   └── signaling.js               # /ws/rtc 客户端（publisher / subscriber）
+├── theme.css                      # ✅ 阶段 3 视觉统一（白底黑字 / 共享 token）
 ├── workbench/index.html|app.js|styles.css      # ✅ 阶段 3
-└── tv/index.html|app.js|styles.css             # ✅ 阶段 3
+├── tv/index.html|app.js|styles.css             # ✅ 阶段 3
+└── headless/index.html|render.js               # ✅ 阶段 4 无头渲染页（复用 avatar.js）
 scripts/
 ├── check_phase1.py                # 架构/编码/契约自检 ✅
 ├── make_demo_glb.py               # ✅ 阶段 3（生成 52 morph target 的示例模型）
@@ -136,7 +138,7 @@ tests/
 ├── unit/                          # 契约 + 阶段 2/3 单元测试 ✅
 ├── test_stream_client.py          # 阶段 2 压测脚本（TTFT / FPS / reset 延迟）✅
 ├── test_rtc_loopback.py           # 阶段 3 WebRTC 闭环脚本 ✅
-└── test_headless_pipeline.py      # 阶段 4 端到端脚本
+└── test_headless_pipeline.py      # ✅ 阶段 4 端到端脚本（含僵尸进程检查）
 assets/models/arkit_demo.glb       # ✅ 阶段 3 示例资产（52 ARKit targets）
 ```
 
@@ -266,7 +268,7 @@ sequenceDiagram
     UP->>WS: start {session_id, model_id, render_mode:"headless", publish_channel?}
     WS->>ENG: start(EngineStartRequest{model_path})
     WS->>CH: get_or_create(channel, kind="headless")
-    WS->>PIPE: start()（视频环 + 音频环共享 t0）
+    WS->>PIPE: start() → renderer.warmup()（Playwright 启动 + 绑定 .glb）+ publisher.start() + 双环
     WS-->>UP: started {channel, model_path, morph_targets_found/missing}
     loop 实时音频（20~40ms 包）
         UP->>WS: PCM（16k / s16le / mono）
@@ -293,7 +295,8 @@ sequenceDiagram
 
 要点：
 
-- 引擎固定 60 FPS 产出 weights；渲染器默认 30 FPS（`RENDER_FPS` 可配），渲染时读取“最新权重”（latest-wins，不排队）。
+- 引擎固定 60 FPS 产出 weights；渲染器默认 30 FPS（`RENDER_FPS` 可配），渲染时读取“最新权重”（latest-wins，不排队）：`/ws/audio` 的发送任务每帧调用 `pipeline.update_weights(weights, pts_ms, epoch)`，渲染环只取最近一份。
+- 音频环固定 20 ms（`HEADLESS_AUDIO_FRAME_MS`）从 48 kHz 有界环形缓冲（`HEADLESS_AUDIO_BUFFER_S`，丢最旧）取帧发布，与视频共用同一 `_t0`。
 - 没有订阅者时默认跳过渲染以节省 CPU（`RENDER_WHEN_IDLE=false`），音频时间轴仍按实时推进，保证新订阅者接入后 A/V 不漂移。
 - 非 `reset` 的常规停止通过 `end` 触发引擎尾帧（`MOCK_TAIL_PADDING_MS`，默认 300ms）。
 - 每次 `reset` 由 `SessionContext` 生成唯一的 `epoch`，并依次传给 `MediaChannel.reset_media(epoch)`、`HeadlessPipeline.reset(epoch)`、`A2FEngine.reset(epoch)`；三者不各自维护计数器（§11.3 I1）。
@@ -304,9 +307,9 @@ sequenceDiagram
 
 | 角色 | 实现 | 说明 |
 |---|---|---|
-| **主方案（验收路径）** | `HeadlessBrowserRenderer`：**Playwright + Headless Chromium** 加载 `web/` 中与 `/workbench` 共用的 Three.js 内核 | 复用同一套 glTF 加载、ARKit morph target 映射、光照/相机/材质逻辑，保证工作台预览与推流画面**像素级一致**；页面以 `?render=headless` 模式启动，通过 WebSocket/`page.evaluate` 接收 weights，按 `RENDER_FPS` 用 `page.screenshot()`（或 CDP `Page.startScreencast`）取 RGB 帧 |
+| **主方案（验收路径）** | `HeadlessBrowserRenderer`：**Playwright + Headless Chromium** 加载 `web/headless/`，该页直接 `import` 与 `/workbench` 共用的 `/shared/avatar.js` | 复用同一套 glTF 加载、ARKit morph target 映射、光照/相机/材质逻辑，保证工作台预览与推流画面**像素级一致**。Chromium 只负责渲染：每帧一次 `page.evaluate` → `applyWeights()` + `renderOnce()` + `canvas.toDataURL("image/png")`，Python 侧用 Pillow 解码成 RGB24。实测 `evaluate` 往返 4~7 ms、PNG 解码 1.9 ms，30 FPS 有余量（`page.screenshot()` 走 CDP 约 50 ms/帧，已弃用） |
 | **云端加速方案（可选）** | `OffscreenGLRenderer`：EGL/OSMesa + moderngl（或 PyRender/Trimesh）离屏渲染 | AutoDL 上可用 EGL 直接占用 GPU 离屏绘制；帧率更高、无浏览器开销；与主方案共用 `BaseRenderer`，按配置切换 |
-| **本地轻量方案（仅测试）** | `MockRenderer`：Pillow 风格化 2D 人脸 | 只用于无 Chromium/无 GPU 的单元测试与 CI 冒烟；**不作为验收渲染路径**，也不解析 glTF 几何，仅按 weights 画示意画面 |
+| **本地轻量方案（仅测试）** | `MockRenderer`：Pillow 风格化 2D 人脸 | 只用于无 Chromium/无 GPU 的单元测试与 CI 冒烟；**不作为验收渲染路径**，也不解析 glTF 几何，仅按 weights（`jawOpen` / `eyeBlink*` / `mouthSmile*`）画示意画面。画面左下角标注 `MOCK RENDERER`，避免与真实渲染混淆 |
 
 三者都实现 [BaseRenderer](../src/pipeline/base.py)，`HeadlessPipeline` 只依赖该抽象，因此：
 
@@ -314,7 +317,15 @@ sequenceDiagram
 - 验收/演示使用 `RENDER_BACKEND=browser`，真正渲染上传的 `.glb`；
 - AutoDL 上可选 `RENDER_BACKEND=offscreen` 提升吞吐。
 
-约束：Chromium/Playwright 与离屏 GL 都运行在**独立线程或子进程**中（Playwright 自带事件循环，GL 上下文绑定线程），不得阻塞主事件循环；每帧必须携带 `update_weights(..., epoch)` 传入的 `epoch`，并在 `reset(epoch)` 后丢弃旧帧。
+约束与实现要点：
+
+- **线程模型**：Chromium/Playwright 运行在专用守护线程里的私有事件循环（`asyncio.run_coroutine_threadsafe` 投递任务），主事件循环从不执行页面 I/O 或 PNG 解码；`aclose()` 在 `_shutdown()` 中依次关闭 page → context → browser → playwright，再停止该线程，因此**客户端断开后不会残留 Chromium 进程**（`tests/test_headless_pipeline.py` 用 `--a2f-renderer=<marker>` 命令行标记做进程级验证）。
+- **启动时机**：`HeadlessPipeline.start()` 会先 `await renderer.warmup()`（启动浏览器 + 绑定 `.glb`）再发 `started`，首包音频即可出帧；实测预热 ≈ 1.2 s，模型绑定 ≈ 15 ms。
+- **帧预算**：每帧必须携带 `update_weights(..., epoch)` 传入的 `epoch`；渲染完成后若 `frame.epoch != self._epoch`（说明期间发生了 `reset`），该帧直接丢弃。
+- **分辨率/帧率**：`RENDER_WIDTH/HEIGHT/FPS` 全部外置；`device_scale_factor=1` 保证 1:1 像素。
+- **无头浏览器 GPU**：`RENDER_BROWSER_CHANNEL=chromium` 用完整 Chromium（本机走 ANGLE/D3D，无 GPU 时回退 SwiftShader）；置空则退回 Playwright 自带 headless shell。
+- `RENDER_BACKEND=offscreen` 仍为阶段 5 预留（AutoDL EGL/OSMesa），当前会返回 `not_implemented` 而不是静默降级。
+- **离线部署**：无头页与 `/workbench` 一样通过 importmap 从 CDN 取 Three.js（SPEC 要求“免构建 + CDN”）。若目标机器无外网，把 `three.module.js` / `examples/jsm/**` 放到 `web/vendor/` 并改写两处 `importmap` 即可，Python 侧无需改动。
 
 ---
 
@@ -514,11 +525,12 @@ sequenceDiagram
 
 | 实现 | 用途 | 3D 能力 |
 |---|---|---|
-| `HeadlessBrowserRenderer` | **验收/演示主方案**：Playwright + Headless Chromium 复用 `web/` 的 Three.js 内核 | ✅ 真正渲染 `.glb` + 52 morph target，与 `/workbench` 画面一致 |
-| `OffscreenGLRenderer` | AutoDL GPU 加速（EGL/OSMesa 离屏） | ✅ 真实 3D，无浏览器开销 |
-| `MockRenderer` | 本地单元测试 / CI 冒烟（无 Chromium、无 GPU） | ⚠️ 仅示意画面，不解析 glTF 几何，不参与验收 |
+| `HeadlessBrowserRenderer` ✅ 已交付 | **验收/演示主方案**：Playwright + Headless Chromium 复用 `web/headless/` + `/shared/avatar.js` | ✅ 真正渲染 `.glb` + 52 morph target，与 `/workbench` 画面一致 |
+| `OffscreenGLRenderer` | AutoDL GPU 加速（EGL/OSMesa 离屏）——阶段 5 | ✅ 真实 3D，无浏览器开销 |
+| `MockRenderer` ✅ 已交付 | 本地单元测试 / CI 冒烟（无 Chromium、无 GPU） | ⚠️ 仅示意画面，不解析 glTF 几何，不参与验收 |
 
 所有实现都把渲染工作放在独立线程/子进程；`RenderFrame` 为紧凑 RGB24 + `pts_ms` + `epoch`。
+需要浏览器的实现额外提供可选 `async warmup()`；`src.pipeline.renderer.warmup_renderer()` 以鸭子类型调用它，因此 `BaseRenderer` 契约本身不变。
 
 ### 12.3 `SessionContext`（[src/core/session.py](../src/core/session.py)）
 

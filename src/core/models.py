@@ -11,6 +11,7 @@ import json
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote
 
 from configs.arkit import (
     ARKIT_BLENDSHAPE_NAMES,
@@ -89,6 +90,21 @@ def resolve_model_path(model_id: str | None, settings: Settings) -> Path | None:
         if candidate.is_file():
             return candidate
     raise ModelNotFoundError(f"model not found: {model_id}")
+
+
+def model_url_for_path(path: Path, settings: Settings) -> str:
+    """Same-origin HTTP URL that serves ``path`` (used by the headless page).
+
+    Any configured model root is addressable, so a model placed in
+    ``DATA_DIR/models`` renders exactly like one shipped in ``assets/models``.
+    """
+    resolved = path.resolve()
+    for root in settings.model_roots:
+        root_resolved = root.resolve()
+        if resolved.is_relative_to(root_resolved) and resolved.is_file():
+            relative = resolved.relative_to(root_resolved).as_posix()
+            return f"/api/models/file/{quote(relative)}"
+    raise ModelPathError(f"model is outside the configured model roots: {path}")
 
 
 def read_glb_json(path: Path) -> dict[str, object]:

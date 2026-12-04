@@ -1,7 +1,11 @@
 """``/ws/audio``: PCM audio upstream, 60 FPS blendshape frames downstream.
 
-Phase 2 scope: the mock engine closed loop. ``render_mode="headless"`` is
-rejected with ``not_implemented`` until the headless pipeline lands in phase 4.
+Two render modes share the same socket and the same engine:
+
+* ``render_mode="none"`` -- pipeline 1, the browser renders the model itself,
+* ``render_mode="headless"`` -- pipeline 2, the server renders the ``.glb`` with
+  :class:`src.pipeline.headless.HeadlessPipeline` and publishes a channel that
+  ``/tv`` can subscribe to without any workbench open.
 """
 
 from __future__ import annotations
@@ -10,6 +14,7 @@ import asyncio
 import json
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -20,7 +25,7 @@ from configs.settings import Settings
 from src.core.audio import AudioChunker
 from src.core.executor import MediaExecutor
 from src.core.metrics import MetricsRegistry
-from src.core.models import ModelError, inspect_glb, resolve_model_path
+from src.core.models import ModelError, inspect_glb, model_url_for_path, resolve_model_path
 from src.core.session import SessionContext
 from src.core.session_manager import (
     DuplicateSessionError,
@@ -29,7 +34,15 @@ from src.core.session_manager import (
 )
 from src.engine.base import EngineError, EngineStartRequest, EngineUnavailableError
 from src.engine.factory import create_engine
-from src.rtc.channel import InMemoryChannelRegistry
+from src.pipeline.headless import HeadlessPipeline
+from src.pipeline.publisher import WebRTCStreamPublisher
+from src.pipeline.renderer import (
+    RendererError,
+    RendererUnavailable,
+    create_renderer,
+    headless_page_url,
+)
+from src.rtc.channel import InMemoryChannelRegistry, InMemoryMediaChannel
 from src.schemas.protocol import (
     BlendshapeFrame,
     EndCommand,
@@ -46,7 +59,7 @@ logger = logging.getLogger("a2f.api.audio")
 
 router = APIRouter()
 
-SUPPORTED_RENDER_MODES = ("none",)
+SUPPORTED_RENDER_MODES = ("none", "headless")
 
 
 class ProtocolError(RuntimeError):
@@ -97,12 +110,20 @@ async def _build_session(
     sessions: SessionManager,
     executor: MediaExecutor,
     channels: InMemoryChannelRegistry,
+    metrics: MetricsRegistry,
+    base_url: str,
 ) -> SessionContext:
     if start.render_mode not in SUPPORTED_RENDER_MODES:
         raise ProtocolError(
             ErrorCode.NOT_IMPLEMENTED,
-            f'render_mode="{start.render_mode}" arrives in phase 4; '
-            'use render_mode="none"',
+            f'render_mode="{start.render_mode}" is not supported; '
+            f'use one of {", ".join(SUPPORTED_RENDER_MODES)}',
+        )
+    headless = start.render_mode == "headless"
+    if headless and not start.model_id:
+        raise ProtocolError(
+            ErrorCode.MODEL_REQUIRED,
+            'render_mode="headless" requires a model_id (.glb inside the model root)',
         )
     model_path = None
     if start.model_id:
@@ -125,9 +146,18 @@ async def _build_session(
         model_path=model_path,
         emotion_params=dict(start.emotion_params),
     )
-    # Pipeline 1 publishes from the browser; binding the channel here lets a
-    # barge-in clear subscriber queues through SessionContext (invariant I1).
-    session.media_channel = channels.get_or_create(channel_id, "pending")
+    # Binding the channel lets a barge-in clear subscriber queues through
+    # SessionContext (invariant I1) for both pipelines.
+    channel: InMemoryMediaChannel = channels.get_or_create(
+        channel_id, "headless" if headless else "pending"
+    )
+    session.media_channel = channel
+
+    if headless:
+        session.headless = _build_headless_pipeline(
+            session, channel, settings, executor, metrics, base_url, model_path
+        )
+
     try:
         await sessions.register(session)
     except (DuplicateSessionError, SessionLimitError) as exc:
@@ -146,6 +176,10 @@ async def _build_session(
                 emotion_params=session.emotion_params,
             )
         )
+        if session.headless is not None:
+            # Warms the render backend (browser launch + .glb bind) so the first
+            # audio packet already produces frames.
+            await session.headless.start()
     except EngineUnavailableError as exc:
         await sessions.unregister(session.session_id)
         await session.aclose()
@@ -154,11 +188,59 @@ async def _build_session(
         await sessions.unregister(session.session_id)
         await session.aclose()
         raise ProtocolError(ErrorCode.ENGINE_ERROR, str(exc)) from exc
+    except RendererUnavailable as exc:
+        await sessions.unregister(session.session_id)
+        await session.aclose()
+        raise ProtocolError(ErrorCode.NOT_IMPLEMENTED, str(exc)) from exc
+    except RendererError as exc:
+        metrics.inc("headless_render_errors_total")
+        await sessions.unregister(session.session_id)
+        await session.aclose()
+        raise ProtocolError(ErrorCode.ENGINE_UNAVAILABLE, str(exc)) from exc
     except Exception:
         await sessions.unregister(session.session_id)
         await session.aclose()
         raise
     return session
+
+
+def _build_headless_pipeline(
+    session: SessionContext,
+    channel: InMemoryMediaChannel,
+    settings: Settings,
+    executor: MediaExecutor,
+    metrics: MetricsRegistry,
+    base_url: str,
+    model_path: Path | None,
+) -> HeadlessPipeline:
+    """Create the renderer + publisher + pipeline for ``render_mode="headless"``."""
+    model_url: str | None = None
+    if model_path is not None:
+        model_url = model_url_for_path(model_path, settings)
+    elif settings.render_backend == "browser":
+        raise ProtocolError(
+            ErrorCode.MODEL_REQUIRED, "the browser renderer needs a .glb model"
+        )
+    try:
+        renderer = create_renderer(
+            settings,
+            page_url=headless_page_url(base_url, settings),
+            model_url=model_url,
+            executor=executor,
+            metrics=metrics,
+        )
+    except RendererError as exc:
+        raise ProtocolError(ErrorCode.NOT_IMPLEMENTED, str(exc)) from exc
+    publisher = WebRTCStreamPublisher(channel, session.session_id, metrics=metrics)
+    return HeadlessPipeline(
+        settings=settings,
+        executor=executor,
+        renderer=renderer,
+        publisher=publisher,
+        metrics=metrics,
+        session_id=session.session_id,
+        epoch=session.epoch,
+    )
 
 
 async def _sender_loop(
@@ -185,6 +267,9 @@ async def _sender_loop(
             is_final=frame.is_final,
             weights=dict(frame.weights),
         ).model_dump_json()
+        if session.headless is not None:
+            # Latest-wins: the render loop always reads the newest weights.
+            session.headless.update_weights(frame.weights, frame.pts_ms, frame.epoch)
         await _send_text(ws, lock, payload)
         ttff_ms = session.stats.record_frame(frame.seq)
         metrics.inc("blendshape_frames_total")
@@ -252,6 +337,10 @@ async def _receive_loop(
             metrics.inc("audio_chunks_in_total", len(chunks))
             for chunk in chunks:
                 await session.engine.feed_audio(chunk)
+                if session.headless is not None:
+                    await session.headless.push_audio(
+                        chunk, session.sample_rate, session.channels
+                    )
             continue
 
         text = message.get("text")
@@ -316,7 +405,15 @@ async def audio_websocket(ws: WebSocket) -> None:
     metrics.add_gauge("ws_audio_active", 1.0)
     try:
         start = await _receive_start(ws, settings.ws_start_timeout_s)
-        session = await _build_session(start, settings, sessions, executor, channels)
+        session = await _build_session(
+            start,
+            settings,
+            sessions,
+            executor,
+            channels,
+            metrics,
+            _public_base_url(ws, settings),
+        )
 
         found: list[str] = []
         missing: list[str] = []
@@ -351,6 +448,11 @@ async def audio_websocket(ws: WebSocket) -> None:
         sender_task = asyncio.create_task(
             _sender_loop(ws, lock, session, metrics), name="a2f-sender"
         )
+        if session.headless is not None:
+            # Pipeline 2 registered itself as the channel's publisher.
+            app.state.rtc.notify_channel_state(
+                channels.get_or_create(session.channel, "headless")
+            )
         reason = await _receive_loop(ws, lock, session, settings, metrics)
         if reason == "end":
             try:
@@ -379,16 +481,61 @@ async def audio_websocket(ws: WebSocket) -> None:
         await _close_quietly(ws, 1011)
     finally:
         metrics.add_gauge("ws_audio_active", -1.0)
-        if sender_task is not None:
-            if not sender_task.done():
-                sender_task.cancel()
-            await asyncio.gather(sender_task, return_exceptions=True)
-        if session is not None:
-            await sessions.unregister(session.session_id)
-            channel = channels.get(session.channel)
-            await session.aclose()
-            if channel is not None:
-                app.state.rtc.notify_channel_state(channel)
+        await _release_session(session, sender_task, sessions, channels, app.state.rtc)
+
+
+async def _release_session(
+    session: SessionContext | None,
+    sender_task: asyncio.Task[None] | None,
+    sessions: SessionManager,
+    channels: InMemoryChannelRegistry,
+    rtc: Any,
+) -> None:
+    """Tear a session down even when this handler task is being cancelled.
+
+    Abandoning the cleanup would leak a headless renderer (Chromium process),
+    which SPEC phase 4 explicitly forbids, so the work runs in its own task and
+    is shielded from the cancellation that unwound the handler.
+    """
+    task = asyncio.create_task(
+        _release_session_inner(session, sender_task, sessions, channels, rtc),
+        name="a2f-session-release",
+    )
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.shield(task)
+        raise
+
+
+async def _release_session_inner(
+    session: SessionContext | None,
+    sender_task: asyncio.Task[None] | None,
+    sessions: SessionManager,
+    channels: InMemoryChannelRegistry,
+    rtc: Any,
+) -> None:
+    if sender_task is not None:
+        if not sender_task.done():
+            sender_task.cancel()
+        await asyncio.gather(sender_task, return_exceptions=True)
+    if session is None:
+        return
+    await sessions.unregister(session.session_id)
+    channel = channels.get(session.channel)
+    await session.aclose()
+    if channel is not None:
+        rtc.notify_channel_state(channel)
+
+
+def _public_base_url(ws: WebSocket, settings: Settings) -> str:
+    """Origin the headless browser should load the render page from."""
+    override = settings.render_public_base_url.strip()
+    if override:
+        return override.rstrip("/")
+    scheme = ws.headers.get("x-forwarded-proto") or "http"
+    host = ws.headers.get("host") or f"127.0.0.1:{settings.port}"
+    return f"{scheme}://{host}"
 
 
 async def _close_quietly(ws: WebSocket, code: int) -> None:

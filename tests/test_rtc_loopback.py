@@ -20,8 +20,6 @@ import argparse
 import asyncio
 import fractions
 import json
-import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -37,6 +35,13 @@ import websockets
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from tests.process_utils import (  # noqa: E402 - path set above
+    free_port,
+    spawn_server as _spawn_server,
+    stop_server as _stop_server,
+    wait_health,
+)
 
 WIDTH, HEIGHT = 640, 480
 AUDIO_RATE = 48000
@@ -288,61 +293,20 @@ async def run_loopback(ws_base: str, duration: float) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# server lifecycle
+# server lifecycle (shared with tests/test_headless_pipeline.py)
 # ---------------------------------------------------------------------------
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def wait_health(base_url: str, timeout_s: float = 25.0) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(f"{base_url}/health", timeout=1.0) as response:
-                if response.status == 200:
-                    return True
-        except Exception:
-            time.sleep(0.1)
-    return False
-
-
 def spawn_server(port: int) -> subprocess.Popen[bytes]:
-    env = os.environ.copy()
-    env.update(
+    return _spawn_server(
+        port,
         {
-            "HOST": "127.0.0.1",
-            "PORT": str(port),
             "ENGINE_TYPE": "mock",
-            "LOG_LEVEL": "warning",
             "DATA_DIR": tempfile.mkdtemp(prefix="a2f-rtc-"),
-            "PYTHONPATH": str(ROOT),
-        }
-    )
-    return subprocess.Popen(
-        [sys.executable, "-m", "src.main"],
-        cwd=str(ROOT),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        },
     )
 
 
 def stop_server(process: subprocess.Popen[bytes]) -> str:
-    output = ""
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:  # pragma: no cover
-            process.kill()
-    if process.stdout is not None:
-        try:
-            output = process.stdout.read().decode("utf-8", "replace")
-        finally:
-            process.stdout.close()
-    return output
+    return _stop_server(process)
 
 
 def http_json(url: str) -> Any:

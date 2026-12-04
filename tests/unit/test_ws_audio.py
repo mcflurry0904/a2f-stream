@@ -154,7 +154,7 @@ def test_invalid_start_is_rejected_with_error_frame(client: TestClient) -> None:
             ws.receive_json()
 
 
-def test_headless_render_mode_is_not_implemented_in_phase_two(client: TestClient) -> None:
+def test_headless_render_mode_requires_a_model(client: TestClient) -> None:
     with client.websocket_connect("/ws/audio") as ws:
         ws.send_json(
             {
@@ -165,7 +165,30 @@ def test_headless_render_mode_is_not_implemented_in_phase_two(client: TestClient
         )
         error = ws.receive_json()
         assert error["type"] == "error"
-        assert error["code"] == "not_implemented"
+        assert error["code"] == "model_required"
+
+
+def test_headless_render_mode_starts_a_pipeline(client: TestClient) -> None:
+    """RENDER_BACKEND=mock keeps this browser-free: the pipeline really runs."""
+    with client.websocket_connect("/ws/audio") as ws:
+        ws.send_json(
+            {
+                "type": "start",
+                "session_id": "headless-2",
+                "render_mode": "headless",
+                "model_id": "arkit_demo.glb",
+                "publish_channel": "headless-2-ch",
+            }
+        )
+        started = ws.receive_json()
+        assert started["type"] == "started"
+        assert started["render_mode"] == "headless"
+        assert started["channel"] == "headless-2-ch"
+        ws.send_json({"type": "end"})
+        while True:
+            message = ws.receive_json()
+            if message["type"] == "end":
+                break
 
 
 def test_missing_model_is_reported(client: TestClient) -> None:

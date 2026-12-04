@@ -396,3 +396,66 @@ $ curl http://127.0.0.1:6011/metrics
 | `mypy`（strict + pydantic 插件） | `Success: no issues found in 36 source files` |
 | `python tests/test_rtc_loopback.py` | 8/8 PASS：视频 **29.1 fps @ 640×480**（116 帧，多次运行 29.11~29.16 fps），音频 196 帧（峰值 6686~6781），首帧 ≈ -17 ms，频道 `video.published≈121 / audio.published≈461`，连接断开后 `peers=0` |
 | `python tests/test_stream_client.py` | 10/10 PASS（阶段 2 回归未受影响） |
+## 12. 阶段 4 实现与自测（2026-12-04）
+
+> 范围：`src/pipeline/`（`HeadlessBrowserRenderer` / `MockRenderer` / `HeadlessPipeline` / `WebRTCStreamPublisher`）、`web/headless/`、`/ws/audio` 的 `render_mode="headless"`、`web/shared/theme.css` + 两个前端视觉统一、`tests/test_headless_pipeline.py`、`tests/process_utils.py`。
+> 未实现（阶段边界）：`RealA2FEngine`、`scripts/check_autodl_env.py`、`scripts/setup_autodl.sh`、`RENDER_BACKEND=offscreen`。
+
+### 12.1 UI 视觉统一（评审要求 1、2）
+
+| 项 | 实现 |
+|---|---|
+| 共享主题 | 新增 [`web/shared/theme.css`](../web/shared/theme.css)：`--bg #FFFFFF` / `--surface #F8F9FA` / `--text #111827` / `--text-muted #6B7280` / `--line #E5E7EB` / `--danger #DC2626`；`workbench` 与 `tv` 各自只保留布局 CSS |
+| 按钮 | 主操作 `#111827` 黑底白字；次操作白底黑字 + 1px 灰框；危险/打断为白底红框红字（`button.danger`） |
+| 红线 | 删除了渐变背景、`backdrop-filter` 毛玻璃、发光阴影（`box-shadow` 光晕）、荧光绿/亮青、深色面板；状态点改为纯黑/灰/红，不再有呼吸式阴影 |
+| 排版 | 删掉装饰性 pill、副标题、`↗` 等符号；`fps`/`帧序号`/`RTT`/频道号等动态数字统一 `font-family: var(--mono)` + `font-variant-numeric: tabular-nums`；`/tv` 仅保留画面 + 控制条 + 浅色半透明角标 |
+| 3D 舞台 | [`web/shared/avatar.js`](../web/shared/avatar.js) 的 `scene.background` 改为 `0xf3f4f6`（浅灰棚拍），光源改为中性白光（Hemisphere + 三段 Directional），三角色光源不再使用蓝色 rim，因此与白底页面自然融合；阶段 4 的 `HeadlessBrowserRenderer` 复用同一内核，推流画面与工作台一致 |
+
+浏览器实测（Playwright 截图 + `getComputedStyle`）：
+
+```text
+workbench: body=rgb(255,255,255) panel=rgb(248,249,250)
+           startBtn=rgb(17,24,39)/rgb(255,255,255)  resetBtn(disabled)=灰
+tv       : body=rgb(255,255,255) badge=rgba(255,255,255,0.88) controls=rgb(255,255,255)
+页面无 console error / pageerror
+```
+
+### 12.2 管线 2 关键实现决策
+
+1. **渲染内核复用**：`web/headless/render.js` 只做三件事——创建 `createAvatar({autoStart:false})`、加载模型、按需 `renderOnce()` + `canvas.toDataURL("image/png")`。glTF→ARKit 映射、光照、取景全部来自 `/shared/avatar.js`，与 `/workbench` 同一个模块。
+2. **抓帧方式**：每帧一次 `page.evaluate` 完成「applyWeights → renderOnce → toDataURL」。实测 `evaluate` 往返 **4.4~7.1 ms**（p50）、Pillow PNG 解码 **1.9 ms**，30 FPS 预算 33 ms 有大量余量。相比之下 CDP `page.screenshot()` 约 **50 ms/帧**（20 fps 上限），已弃用。
+3. **线程模型**：Playwright + 页面运行在专用守护线程的私有事件循环中，主协程只通过 `run_coroutine_threadsafe` 投递；PNG 解码也在该线程完成，事件循环不做像素级 CPU 工作（AGENT.md 异步红线）。
+4. **无僵尸渲染进程**：`aclose()` → `_shutdown()` 依次关闭 page → context → browser → `playwright.stop()`，随后停止线程；Chromium 命令行带 `--a2f-renderer=<RENDER_PROCESS_MARKER|uuid>`，验收脚本据此做**进程级**检查。
+5. **单一时间原点**：`HeadlessPipeline._t0` 同时驱动视频环（`RENDER_FPS`）与音频环（`HEADLESS_AUDIO_FRAME_MS`=20ms）；`reset(epoch)` 会清 48k 音频环、权重归 rest、两个索引归零并重锚 `_t0`，使 `pts_ms` 从 0 重新开始（I3），而订阅端 track 的 RTP 时间戳保持单调（§8.4）。
+6. **latest-wins**：`/ws/audio` 的发送任务每帧调用 `update_weights(weights, pts_ms, epoch)`，渲染环只读最近一份；无订阅者且 `RENDER_WHEN_IDLE=false` 时跳过渲染（`idle_skips`），音频环仍按实时推进，保证新订阅者接入后 A/V 不漂移。
+7. **启动时序**：`HeadlessPipeline.start()` 先 `warmup_renderer()`（启动 Chromium + 绑定 `.glb`），再发 `started`，首包音频即可出帧。实测预热 1.18~1.31 s，模型绑定 13~15 ms。
+8. **模型同源服务**：新增 `GET /api/models/file/{model_id}`（`FileResponse`，复用 `resolve_model_path` 沙箱），无头页与页面同源加载 `.glb`，无需 CORS，也支持 `DATA_DIR/models` 下的模型。
+9. **会话释放防泄漏**：`/ws/audio` 的 `finally` 把清理放进独立任务并 `asyncio.shield` 两次，避免 handler 被取消时跳过 `session.aclose()` 而留下 Chromium。
+10. **指标**：`headless_video_frames_total`、`headless_audio_frames_total`、`headless_resets_total`、`headless_render_errors_total`、`headless_render_skipped_total`、`headless_audio_dropped_samples_total`；gauge `headless_pipelines_active`、`headless_renderers_active`（后者由渲染器在浏览器真正起来后 +1、关闭时 -1）。
+
+### 12.3 自测结果
+
+| 命令 | 结果 |
+|---|---|
+| `python scripts/check_phase1.py` | 8 项 PASS（36 模块；136 导入边 / 134 运行时边无环；0 分层违规；83 个文本文件 UTF-8/LF） |
+| `pytest tests/unit/` | **146 passed**（阶段 3 的 131 + 管线 2 新增 14 + 1 条 `/ws/audio` headless 用例；原 phase2「not_implemented」用例改写为 `model_required` + pipeline 启动） |
+| `mypy`（strict + pydantic 插件） | `Success: no issues found in 39 source files` |
+| `python tests/test_headless_pipeline.py`（`RENDER_BACKEND=browser`） | **16/16 PASS**：启动 1176 ms（含浏览器预热）、`arkit=52/52`、订阅端 `connected`、**130 帧 640×480 @ 30.13~30.43 fps**、帧内非背景像素 27.9%、音频 274 帧峰值 12596、`reset` epoch=1 后继续出帧 31 帧、视频 PTS 单调、renderer `captures=90 / errors=0`、kill 场景 `sessions=0 / renderers_active=0`（0.2 s）、**zombie Chromium = 0** |
+| `python tests/test_headless_pipeline.py --backend mock` | 16/16 PASS（无 Chromium 路径，30.18 fps） |
+| `python tests/test_rtc_loopback.py` | 8/8 PASS（阶段 3 回归，视觉与中继改动未影响链路） |
+| 浏览器实测 `/tv` | headless 会话进行中打开 `/tv/?channel=hl-tv-demo`：`已连接 · 640×480 · 60.0 fps · RTT 3 ms`，画面为真实 `.glb` 渲染（非 Mock 示意） |
+
+补充验证（几何确实被 morph target 驱动）：同一模型下 `jawOpen=1` 相对 rest 改变 **1.22%** 像素（max delta 250），`eyeBlink*=1` 改变 **0.71%**，说明 52 个 morph target 真正参与了网格变形。
+
+### 12.4 SPEC 阶段 4 验收对照
+
+| 验收标准 | 证据 | 结果 |
+|---|---|---|
+| 不打开 `/workbench`，运行 `tests/test_headless_pipeline.py` 推入音频并指定 `.glb` | 脚本仅用 `/ws/audio` + `/ws/rtc`，`render_mode="headless"`、`model_id="arkit_demo.glb"` | ✅ |
+| 打开 `/tv` 订阅该任务频道，直接看到数字人开口说话的音画同步流 | `/tv/?channel=hl-tv-demo` → `已连接 · 640×480 · 60.0 fps · RTT 3 ms`；视频 130 帧 @30fps 且非背景像素 27.9%，音频非静音（峰值 12596） | ✅ |
+| 客户端断开或强杀后无僵尸渲染进程、内存恢复基准 | 强杀（TCP abort）后 `sessions=0`、`headless_renderers_active=0`（0.2 s）、marker 进程数 0；服务端进程树 RSS 83.5 → 118.8 MB（CPython 不归还全部 arena，脚本按“有界增长”断言） | ✅ |
+| 不提前实现阶段 5 | 无 `RealA2FEngine`/AutoDL 脚本；`RENDER_BACKEND=offscreen` 返回 `not_implemented` | ✅ |
+
+### 12.5 阶段 4 的 `TODO(VERIFY_ON_CLOUD)` 索引
+
+仍为 **0**：浏览器渲染与 WebRTC 都是本地可验证路径；GPU/TRT 相关核对项全部留待阶段 5（清单见 §4）。

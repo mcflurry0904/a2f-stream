@@ -14,3 +14,8 @@ numpy>=1.26
 pillow>=10.4
 aiortc>=1.10
 websockets>=13.0
+
+# Pipeline 2 acceptance path (RENDER_BACKEND=browser). After installing, run
+#   python -m playwright install chromium
+# RENDER_BACKEND=mock (tests/CI) works without the browser download.
+playwright>=1.45

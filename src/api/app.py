@@ -85,7 +85,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        description="Audio2Face blendshape streaming service (phase 3)",
+        description="Audio2Face blendshape streaming service (phase 4)",
         lifespan=lifespan,
     )
     channels = InMemoryChannelRegistry(settings)
@@ -103,6 +103,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "rtc_peers_active",
         "rtc_publishers_active",
         "rtc_subscribers_active",
+        "headless_pipelines_active",
+        "headless_renderers_active",
     ):
         metrics.set_gauge(gauge, 0.0)
 
@@ -126,6 +128,7 @@ def _mount_static(app: FastAPI) -> None:
     for name, directory, mount_path in (
         ("workbench", WEB_ROOT / "workbench", "/workbench"),
         ("tv", WEB_ROOT / "tv", "/tv"),
+        ("headless", WEB_ROOT / "headless", "/headless"),
         ("shared", WEB_ROOT / "shared", "/shared"),
         ("assets", ASSETS_ROOT, "/assets"),
     ):

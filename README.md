@@ -12,12 +12,14 @@
 |---|---|---|
 | 阶段 1 | 架构设计、协议契约与接口定义 | ✅ 已通过评审 |
 | 阶段 2 | 后端核心引擎 + Mock 闭环 + 单元测试 | ✅ 已通过评审 |
-| 阶段 3 | 管线 1 闭环（`/workbench` + `/tv` + WebRTC 信令） | ✅ **已完成，等待验收** |
-| 阶段 4 | 管线 2 闭环（无头渲染 + 音画合流推流） | ⬜ 未开始 |
+| 阶段 3 | 管线 1 闭环（`/workbench` + `/tv` + WebRTC 信令） | ✅ 已通过评审 |
+| 阶段 4 | 管线 2 闭环（无头渲染 + 音画合流推流） | ✅ **已完成，等待验收** |
 | 阶段 5 | AutoDL 真实引擎封装 + 部署脚本 + Review 文档 | ⬜ 未开始 |
 
 > 阶段 3 交付：`src/rtc/`（MediaChannel / Tracks / Relay / SignalingHub）、`/ws/rtc`、静态托管、`scripts/make_demo_glb.py` 与 `web/{workbench,tv,shared}`。
-> 阶段 4 的无头渲染管线与阶段 5 的 `RealA2FEngine` **尚未实现**：`render_mode="headless"` 仍返回 `not_implemented`。
+> 阶段 4 交付：`src/pipeline/`（`HeadlessBrowserRenderer` / `MockRenderer` / `HeadlessPipeline` / `WebRTCStreamPublisher`）、`web/headless/`、`/ws/audio` 的 `render_mode="headless"`、`tests/test_headless_pipeline.py`。
+> 阶段 4 同时统一了两个前端的视觉风格（`web/shared/theme.css`，白底黑字极简），3D 舞台改为浅灰棚拍背景。
+> 阶段 5 的 `RealA2FEngine` 与 AutoDL 脚本仍未实现。
 
 ---
 
@@ -56,10 +58,16 @@ python -m venv .venv
 # 3) WebRTC 闭环：真实 aiortc publisher/subscriber 验证中继与 /tv 订阅链路
 .venv\Scripts\python.exe tests\test_rtc_loopback.py
 
-# 4) 重新生成示例模型（52 ARKit morph targets）
+# 4) 管线 2 端到端（默认使用 Playwright + Headless Chromium 真实渲染 .glb）
+.venv\Scripts\python.exe -m playwright install chromium   # 首次需要下载 Chromium
+.venv\Scripts\python.exe tests\test_headless_pipeline.py
+#    无 Chromium 的机器可跑轻量渲染路径：
+.venv\Scripts\python.exe tests\test_headless_pipeline.py --backend mock
+
+# 5) 重新生成示例模型（52 ARKit morph targets）
 .venv\Scripts\python.exe scripts\make_demo_glb.py
 
-# 5) 架构与编码自检、严格类型检查
+# 6) 架构与编码自检、严格类型检查
 .venv\Scripts\python.exe scripts\check_phase1.py
 .venv\Scripts\python.exe -m mypy
 ```
@@ -71,6 +79,8 @@ source .venv/bin/activate
 pip install -r requirements-dev.txt
 pytest tests/unit/
 python tests/test_stream_client.py
+python tests/test_rtc_loopback.py
+python tests/test_headless_pipeline.py
 python scripts/check_phase1.py
 mypy
 ```
@@ -107,19 +117,68 @@ curl.exe http://127.0.0.1:6006/metrics
 预期输出：
 
 ```text
-[PASS] imports (31 modules)
-[PASS] acyclic imports (78 edges, 76 runtime)
-[PASS] layering rules (71 runtime edges)
+[PASS] imports (36 modules)
+[PASS] acyclic imports (136 edges, 134 runtime)
+[PASS] layering rules (134 runtime edges)
 [PASS] abstract contracts (39 abstract members)
 [PASS] type annotations (105 callables)
 [PASS] data contracts (52 ARKit names, epoch, ws/rtc models)
-[PASS] text encoding (55 files: UTF-8, no BOM, LF)
+[PASS] text encoding (83 files: UTF-8, no BOM, LF)
 [PASS] mock engine isolation (no CUDA/TensorRT imports)
 PHASE 1 CHECKS PASSED
 ```
 
 > 编码校验可用 `python scripts/check_phase1.py --fix` 自动修复为 UTF-8（无 BOM）+ LF。
 
+---
+
+## 管线 2 手动验收（阶段 4）
+
+> 管线 2 不需要打开 `/workbench`：上游把 PCM 推给 `/ws/audio`，服务端自己渲染并推流。
+
+1. 准备 Chromium（首次一次即可）：
+
+   ```powershell
+   .venv\Scripts\python.exe -m playwright install chromium
+   ```
+
+2. 以浏览器渲染后端启动服务：
+
+   ```powershell
+   $env:RENDER_BACKEND="browser"     # 默认 mock；验收请用 browser
+   .venv\Scripts\python.exe -m src.main
+   ```
+
+3. 另开终端跑端到端脚本（自动起一个临时服务，除非传 `--url`）：
+
+   ```powershell
+   .venv\Scripts\python.exe tests\test_headless_pipeline.py            # 真实 Chromium
+   .venv\Scripts\python.exe tests\test_headless_pipeline.py --backend mock
+   ```
+
+   脚本会推入合成语音、订阅 `/ws/rtc`、量测 A/V、发一次 `reset`，最后用“强杀客户端”的方式验证无残留。
+
+4. 也可以用浏览器手动看：脚本打印的 `channel` 就是频道号。保持服务运行时执行
+
+   ```
+   POST /ws/audio  →  {"type":"start","session_id":"demo","render_mode":"headless",
+                       "model_id":"arkit_demo.glb","publish_channel":"demo"}
+   ```
+
+   然后打开 <http://localhost:6006/tv/?channel=demo>，应直接看到数字人开口说话的音画同步画面。
+   右上角角标显示 `已连接 · 640×480 · xx fps · RTT x ms`。
+
+5. 结束会话（发送 `end` 或直接断开连接）后检查：
+
+   ```powershell
+   curl.exe http://127.0.0.1:6006/metrics
+   ```
+
+   `gauges.headless_renderers_active` 与 `gauges.headless_pipelines_active` 应回到 `0`，
+   `sessions` 为空；`RENDER_PROCESS_MARKER` 标记的 Chromium 进程数为 0。
+
+`RENDER_BACKEND=mock` 是给单测/CI 用的轻量示意渲染器（画面左下角标注 `MOCK RENDERER`），
+不解析 glTF 几何，**不作为验收渲染路径**。`RENDER_BACKEND=offscreen` 预留给阶段 5。
 ---
 
 ## 架构速览
@@ -147,16 +206,16 @@ flowchart LR
 configs/        # 52 ARKit 常量、pydantic-settings 配置
 docs/           # 架构与协议文档
 src/
-  api/          # FastAPI 路由（阶段 2/3 实现）
-  core/         # 队列、媒体包、执行器/指标协议、SessionContext
-  engine/       # BaseA2FEngine（Mock/Real 实现在阶段 2/5）
-  pipeline/     # BaseRenderer / BaseStreamPublisher（阶段 4 实现）
-  rtc/          # MediaChannel / 信令契约（阶段 3 实现）
+  api/          # FastAPI 路由（阶段 2–4）
+  core/         # 队列、媒体包、执行器/指标、SessionContext
+  engine/       # MockA2FEngine（阶段 2）；RealA2FEngine 在阶段 5
+  pipeline/     # 无头渲染 + 音画合流 + 频道发布（阶段 4）
+  rtc/          # MediaChannel / Tracks / Relay / 信令（阶段 3）
   schemas/      # 线上协议模型
-scripts/        # check_phase1.py（后续新增 AutoDL 自检脚本）
-tests/          # 契约测试（阶段 2 起扩展为单元/压测）
-web/            # workbench / tv（阶段 3）
-assets/models/  # 示例 ARKit .glb（阶段 3）
+scripts/        # check_phase1.py、make_demo_glb.py（AutoDL 脚本在阶段 5）
+tests/          # 单元测试 + 三条验收脚本（stream / rtc / headless）
+web/            # workbench / tv / shared / headless
+assets/models/  # 示例 ARKit .glb
 ```
 
 ---
@@ -173,8 +232,8 @@ assets/models/  # 示例 ARKit .glb（阶段 3）
 
 ## 下一阶段入口条件
 
-阶段 1 评审通过（明确回复“通过”）后进入阶段 2：
+阶段 4 评审通过后进入阶段 5：
 
-1. 实现 `configs/`、`schemas/`、`core/` 的可运行版本；
-2. 实现 `MockA2FEngine` 与 `/ws/audio` 服务；
-3. 交付 `tests/unit/` 与 `tests/test_stream_client.py`，满足 SPEC 阶段 2 的 58–62 FPS、TTFT 与 100ms reset 验收。
+1. 实现 `RealA2FEngine`（延迟导入 TensorRT / CUDA，`ENGINE_TYPE=mock` 时不得触发 GPU 依赖）；
+2. 交付 `scripts/check_autodl_env.py` 与 `scripts/setup_autodl.sh`；
+3. 在 `REVIEW_NOTES.md` 汇总全部 `# TODO(VERIFY_ON_CLOUD)` 位置与核对项，全量 `pytest` 通过。
