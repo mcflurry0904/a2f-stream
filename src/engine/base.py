@@ -59,6 +59,14 @@ class EngineFrame:
     weights: Mapping[str, float]
     is_final: bool = False
 
+    def __post_init__(self) -> None:
+        if self.seq < 0:
+            raise ValueError("seq must be non-negative")
+        if self.pts_ms < 0:
+            raise ValueError("pts_ms must be non-negative")
+        if self.epoch < 0:
+            raise ValueError("epoch must be non-negative")
+
 
 class BaseA2FEngine(ABC):
     """Streaming audio -> 60 FPS ARKit weights.
@@ -69,7 +77,7 @@ class BaseA2FEngine(ABC):
         await engine.start(request)               # load model / backend
         await engine.feed_audio(chunk)            # 0..N times, any packet size
         frame = await engine.read_frame()         # call at ~fps until None
-        await engine.reset()                      # barge-in, idempotent
+        await engine.reset(epoch)                 # barge-in, idempotent
         await engine.aclose()                     # idempotent
 
     Rules:
@@ -79,9 +87,13 @@ class BaseA2FEngine(ABC):
       Blocking inference runs in a :class:`src.core.execution.TaskExecutor`.
     * Buffered audio is bounded (``settings.engine_max_queue_seconds``) and
       drops the oldest samples under back-pressure.
-    * ``reset`` must not wait for an in-flight inference: it bumps the epoch,
-      clears the input ring and restarts ``seq``/``pts_ms`` at zero. Frames
-      produced for an older epoch are discarded by the pipeline.
+    * ``epoch`` belongs to :class:`src.core.session.SessionContext`, not to the
+      engine: ``reset(epoch)`` stores the supplied value and every subsequent
+      :class:`EngineFrame` carries it. The engine must never increment an epoch
+      on its own, otherwise the session, engine and media channel would drift.
+    * ``reset`` must not wait for an in-flight inference: it adopts the new
+      epoch, clears the input ring and restarts ``seq``/``pts_ms`` at zero.
+      Frames produced for an older epoch are discarded by the pipeline.
     * ``end_stream`` flushes the remaining audio plus a zero-padded tail
       (``settings.mock_tail_padding_ms``) and marks the final frame.
     """
@@ -116,8 +128,13 @@ class BaseA2FEngine(ABC):
         """Return the next frame, or ``None`` after the final frame."""
 
     @abstractmethod
-    async def reset(self) -> None:
-        """Drop buffered audio and restart the sequence numbers (barge-in)."""
+    async def reset(self, epoch: int) -> None:
+        """Adopt ``epoch`` and drop buffered audio; restart sequence numbers.
+
+        ``epoch`` is supplied by the session (single source of truth). The engine
+        MUST use exactly this value for every frame emitted afterwards and MUST
+        NOT maintain a second counter.
+        """
 
     @abstractmethod
     async def aclose(self) -> None:

@@ -70,13 +70,16 @@ mypy
 
 ```text
 [PASS] imports (19 modules)
-[PASS] acyclic imports (20 edges, 18 runtime)
-[PASS] layering rules (18 runtime edges)
+[PASS] acyclic imports (22 edges, 20 runtime)
+[PASS] layering rules (20 runtime edges)
 [PASS] abstract contracts (39 abstract members)
-[PASS] type annotations (86 callables)
-[PASS] data contracts (52 ARKit names, ws/rtc models)
+[PASS] type annotations (88 callables)
+[PASS] data contracts (52 ARKit names, epoch, ws/rtc models)
+[PASS] text encoding (34 files: UTF-8, no BOM, LF)
 PHASE 1 CHECKS PASSED
 ```
+
+> 编码校验可用 `python scripts/check_phase1.py --fix` 自动修复为 UTF-8（无 BOM）+ LF。
 
 ---
 
@@ -89,13 +92,13 @@ flowchart LR
     WS --> ENG["A2FEngine<br/>Mock / Real"]
     ENG --> WGT["60 FPS ARKit weights"]
     WGT --> WB
-    WGT --> HEAD["HeadlessPipeline<br/>渲染 + 48k 音频"]
+    WGT --> HEAD["HeadlessPipeline<br/>Chromium + Three.js 渲染 + 48k 音频"]
     WB -->|"WebRTC 推流"| CH["MediaChannel"]
     HEAD --> CH
     CH -->|"WebRTC 订阅"| TV["/tv 统一播放端"]
 ```
 
-两条管线共用同一个 `/tv`：它们都只向 `MediaChannel` 发布统一的 `VideoPacket` / `AudioPacket`，订阅端只关心频道号。详见 [docs/ARCHITECTURE.md §7](docs/ARCHITECTURE.md)。
+两条管线共用同一个 `/tv`：它们都只向 `MediaChannel` 发布统一的 `VideoPacket` / `AudioPacket`（均携带 `epoch`），订阅端只关心频道号。管线 2 的验收渲染路径是 **Playwright + Headless Chromium 复用 `web/` 的 Three.js 内核**，从而真正渲染 `.glb`；本地测试可切换到轻量 `MockRenderer`。详见 [docs/ARCHITECTURE.md §6.1](docs/ARCHITECTURE.md)。
 
 ---
 

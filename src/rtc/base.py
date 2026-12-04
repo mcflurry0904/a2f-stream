@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Mapping, Protocol, TypeVar
 
-from src.core.media import AudioPacket, VideoPacket
+from src.core.media import AudioPacket, MediaResetReport, VideoPacket
 from src.schemas.protocol import ChannelKind, SignalingRole
 
 T = TypeVar("T")
@@ -87,16 +87,13 @@ class ChannelSubscription:
             self.audio.close()
 
 
-@dataclass(frozen=True, slots=True)
-class MediaResetReport:
-    epoch: int
-    cleared_video_packets: int
-    cleared_audio_packets: int
-    subscribers_cleared: int
-
-
 class MediaChannel(ABC):
-    """One addressable A/V stream, published by one peer and read by many."""
+    """One addressable A/V stream, published by one peer and read by many.
+
+    ``MediaChannel`` satisfies :class:`src.core.session.MediaResetter`
+    structurally, so ``SessionContext`` can invalidate media after a barge-in
+    without ``src.core`` importing this module at runtime.
+    """
 
     @property
     @abstractmethod
@@ -152,7 +149,15 @@ class MediaChannel(ABC):
 
     @abstractmethod
     def reset_media(self, epoch: int) -> MediaResetReport:
-        """Clear every subscriber queue so stale frames cannot leak after reset."""
+        """Invalidate queued media for ``epoch`` (barge-in).
+
+        Called by :meth:`src.core.session.SessionContext.reset` for **both**
+        pipelines: pipeline 1 attaches the browser relay's channel, pipeline 2
+        attaches the headless publisher's channel. Implementations clear every
+        subscriber queue (``MediaBroadcaster.clear``) and return how much was
+        dropped; packets already in flight are additionally rejected by the
+        epoch check on the consumer side.
+        """
 
     @abstractmethod
     def touch(self) -> None: ...

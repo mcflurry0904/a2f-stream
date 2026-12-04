@@ -11,8 +11,10 @@ phase 1 is satisfied. Runtime behaviour is covered in phase 2.
 from __future__ import annotations
 
 import ast
+import codecs
 import importlib
 import inspect
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,45 @@ from typing import Any, Iterable, get_type_hints
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# Directories that never contain phase 1 text deliverables.
+EXCLUDED_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "env",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".local_data",
+        "logs",
+        "node_modules",
+        "build",
+        "dist",
+    }
+)
+TEXT_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".md",
+        ".toml",
+        ".txt",
+        ".cfg",
+        ".ini",
+        ".yml",
+        ".yaml",
+        ".sh",
+        ".js",
+        ".css",
+        ".html",
+        ".json",
+        ".example",
+        ".gitkeep",
+    }
+)
+TEXT_NAMES: frozenset[str] = frozenset({".gitignore", ".gitattributes", ".env.example"})
 
 CONTRACT_MODULES: tuple[str, ...] = (
     "configs",
@@ -340,6 +381,12 @@ def check_annotations(
 
 def check_contracts() -> list[str]:
     from configs.arkit import ARKIT_BLENDSHAPE_COUNT, ARKIT_BLENDSHAPE_NAMES, ARKIT_BLENDSHAPE_SET
+    from configs.settings import Settings
+    from src.core.media import AudioPacket, VideoPacket
+    from src.core.session import MediaResetter, SessionContext
+    from src.engine.base import BaseA2FEngine, EngineFrame
+    from src.pipeline.base import HeadlessMediaPipeline, RenderFrame
+    from src.rtc.base import MediaChannel
     from src.schemas.protocol import (
         BlendshapeFrame,
         ChannelState,
@@ -375,14 +422,14 @@ def check_contracts() -> list[str]:
     )
     if start.render_mode != "headless":
         errors.append("StartCommand render_mode not preserved")
-    try:
-        StartCommand.model_validate(
-            {"type": "start", "session_id": "x", "model_id": "../../etc/passwd"}
-        )
-    except Exception:
-        pass
-    else:
-        errors.append("StartCommand accepted a path traversal model_id")
+    for bad_model_id in ("../../etc/passwd", "/abs/model.glb", "C:\\m\\a.glb", "x.bin"):
+        try:
+            StartCommand.model_validate(
+                {"type": "start", "session_id": "x", "model_id": bad_model_id}
+            )
+        except Exception:
+            continue
+        errors.append(f"StartCommand accepted an unsafe model_id: {bad_model_id!r}")
     SignalingOffer.model_validate({"type": "offer", "sdp": "v=0", "role": "publisher", "channel": "c1"})
     SignalingAnswer.model_validate({"type": "answer", "sdp": "v=0", "role": "publisher", "channel": "c1"})
     ChannelState(
@@ -393,10 +440,100 @@ def check_contracts() -> list[str]:
         audio_ready=True,
         kind="workbench",
     )
+
+    # --- epoch contract (invariant I1) -----------------------------------
+    if "epoch" not in VideoPacket.__dataclass_fields__:
+        errors.append("VideoPacket is missing the epoch field")
+    if "epoch" not in AudioPacket.__dataclass_fields__:
+        errors.append("AudioPacket is missing the epoch field")
+    if "epoch" not in RenderFrame.__dataclass_fields__:
+        errors.append("RenderFrame is missing the epoch field")
+    if "epoch" not in EngineFrame.__dataclass_fields__:
+        errors.append("EngineFrame is missing the epoch field")
+    if "epoch" not in inspect.signature(BaseA2FEngine.reset).parameters:
+        errors.append("BaseA2FEngine.reset() must accept an explicit epoch")
+    if "epoch" not in inspect.signature(HeadlessMediaPipeline.reset).parameters:
+        errors.append("HeadlessMediaPipeline.reset() must accept an explicit epoch")
+    if "epoch" not in inspect.signature(HeadlessMediaPipeline.update_weights).parameters:
+        errors.append("HeadlessMediaPipeline.update_weights() must accept an explicit epoch")
+    if "epoch" not in inspect.signature(MediaChannel.reset_media).parameters:
+        errors.append("MediaChannel.reset_media() must accept an explicit epoch")
+    if "media_channel" not in SessionContext.__dataclass_fields__:
+        errors.append("SessionContext is missing the media_channel reset hook")
+    if not issubclass(MediaChannel, MediaResetter):
+        errors.append("MediaChannel does not satisfy the core MediaResetter protocol")
+
+    # --- removed conflicting setting -------------------------------------
+    if hasattr(Settings, "allow_absolute_model_paths"):
+        errors.append("allow_absolute_model_paths must not exist (model ids are sandboxed)")
     return errors
 
 
-def main() -> int:
+def check_text_encoding() -> tuple[int, list[str]]:
+    """Every phase 1 text deliverable must be UTF-8 without BOM and LF-only."""
+    checked = 0
+    errors: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+        for filename in sorted(filenames):
+            path = Path(dirpath) / filename
+            if filename not in TEXT_NAMES and path.suffix.lower() not in TEXT_SUFFIXES:
+                continue
+            checked += 1
+            relative = path.relative_to(ROOT).as_posix()
+            data = path.read_bytes()
+            if data.startswith((codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+                errors.append(f"{relative}: contains a byte-order mark")
+                continue
+            if b"\x00" in data:
+                errors.append(f"{relative}: contains NUL bytes (UTF-16/binary)")
+                continue
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                errors.append(f"{relative}: not valid UTF-8 ({exc.reason} at {exc.start})")
+                continue
+            if b"\r\n" in data:
+                errors.append(f"{relative}: contains CRLF line endings (expected LF)")
+    return checked, errors
+
+
+def normalize_text_files() -> list[str]:
+    """Rewrite text files as UTF-8 (no BOM) with LF endings."""
+    changed: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+        for filename in sorted(filenames):
+            path = Path(dirpath) / filename
+            if filename not in TEXT_NAMES and path.suffix.lower() not in TEXT_SUFFIXES:
+                continue
+            relative = path.relative_to(ROOT).as_posix()
+            data = path.read_bytes()
+            try:
+                if data.startswith(codecs.BOM_UTF8):
+                    text = data.decode("utf-8-sig")
+                elif data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+                    text = data.decode("utf-16")
+                else:
+                    text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            normalized = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+            if normalized != data:
+                path.write_bytes(normalized)
+                changed.append(relative)
+    return changed
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if "--fix" in arguments:
+        fixed = normalize_text_files()
+        for relative in fixed:
+            print(f"[FIX ] {relative} -> UTF-8 (no BOM), LF")
+        if fixed:
+            print(f"[FIX ] normalized {len(fixed)} file(s)")
+
     modules = discover_modules()
     edges = collect_edges(modules)
     type_only = collect_type_only_names(modules)
@@ -408,6 +545,7 @@ def main() -> int:
     abstract_methods, abc_errors = check_abcs()
     annotated, annotation_errors = check_annotations(type_only)
     contract_errors = check_contracts()
+    encoded, encoding_errors = check_text_encoding()
 
     checks: list[tuple[str, list[str]]] = [
         (f"imports ({imported} modules)", import_errors),
@@ -415,7 +553,8 @@ def main() -> int:
         (f"layering rules ({runtime_edges} runtime edges)", layering),
         (f"abstract contracts ({abstract_methods} abstract members)", abc_errors),
         (f"type annotations ({annotated} callables)", annotation_errors),
-        ("data contracts (52 ARKit names, ws/rtc models)", contract_errors),
+        ("data contracts (52 ARKit names, epoch, ws/rtc models)", contract_errors),
+        (f"text encoding ({encoded} files: UTF-8, no BOM, LF)", encoding_errors),
     ]
     failed = False
     for label, errors in checks:

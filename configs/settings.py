@@ -77,10 +77,15 @@ class Settings(BaseSettings):
     max_subscribers_per_channel: int = Field(default=16, ge=1, le=256)
 
     # --- headless renderer -------------------------------------------------
+    # mock      : lightweight Pillow renderer, local tests / CI only
+    # browser   : Playwright + Headless Chromium reusing the web/ Three.js kernel
+    # offscreen : EGL/OSMesa offscreen GL (AutoDL GPU hosts)
+    render_backend: Literal["mock", "browser", "offscreen"] = "mock"
     render_width: int = Field(default=640, ge=64, le=1920)
     render_height: int = Field(default=480, ge=64, le=1080)
     render_fps: int = Field(default=30, ge=1, le=120)
     render_when_idle: bool = False
+    render_nav_timeout_ms: int = Field(default=15000, ge=1000, le=120000)
 
     # --- webrtc ------------------------------------------------------------
     ice_servers: str = ""
@@ -91,7 +96,6 @@ class Settings(BaseSettings):
 
     # --- misc --------------------------------------------------------------
     metrics_enable_prometheus: bool = True
-    allow_absolute_model_paths: bool = False
 
     @field_validator("data_dir", mode="before")
     @classmethod

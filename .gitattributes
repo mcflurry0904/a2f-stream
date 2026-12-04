@@ -1,19 +1,7 @@
-# Normalize text files so Linux (AutoDL) and Windows checkouts stay identical.
-* text=auto
-*.py text eol=lf
-*.md text eol=lf
-*.json text eol=lf
-*.toml text eol=lf
-*.txt text eol=lf
-*.cfg text eol=lf
-*.yml text eol=lf
-*.yaml text eol=lf
-*.sh text eol=lf
-*.js text eol=lf
-*.css text eol=lf
-*.html text eol=lf
-*.gltf text eol=lf
-.env.example text eol=lf
+# Normalize every text file so Windows and Linux (AutoDL) checkouts are identical.
+# Repository standard: UTF-8 (no BOM) + LF; scripts/check_phase1.py enforces it
+# (run `python scripts/check_phase1.py --fix` to normalize automatically).
+* text=auto eol=lf
 
 # Binary assets: never touch line endings.
 *.png binary

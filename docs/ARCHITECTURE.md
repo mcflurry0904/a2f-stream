@@ -107,8 +107,10 @@ src/
 │   ├── real.py                    # RealA2FEngine（阶段 5，延迟导入）
 │   └── factory.py                 # ENGINE_TYPE 选择（阶段 2）
 ├── pipeline/
-│   ├── renderer.py                # MockHeadlessRenderer（阶段 4）
-│   ├── headless.py                # HeadlessPipeline（阶段 4）
+├── pipeline/
+│   ├── headless.py                # HeadlessPipeline 编排（阶段 4）
+│   ├── renderer_browser.py        # HeadlessBrowserRenderer：Playwright + Chromium + Three.js（阶段 4 主方案）
+│   ├── renderer_mock.py           # MockRenderer：Pillow 风格化 2D，仅本地/CI 冒烟
 │   ├── publisher.py               # WebRTCStreamPublisher / RTMP 预留（阶段 4）
 │   └── ...
 ├── rtc/
@@ -174,7 +176,7 @@ flowchart LR
         UP["上游系统<br/>实时 PCM"] -->|"WebSocket"| WS2["/ws/audio"]
         WS2 --> ENG2["A2FEngine<br/>Mock / Real"]
         ENG2 -->|"60 FPS weights"| HEAD["HeadlessPipeline"]
-        HEAD --> REN["HeadlessRenderer<br/>线程池"]
+        HEAD --> REN["HeadlessRenderer<br/>Chromium + Three.js"]
         HEAD --> MUX["音频重采样 48k + PTS"]
         REN --> MEDIA2["VideoPacket"]
         MUX --> MEDIA3["AudioPacket"]
@@ -263,7 +265,7 @@ sequenceDiagram
         WS->>ENG: feed_audio(chunk)
         WS->>PIPE: push_audio(chunk) → 重采样 48k → 有界环形缓冲
         ENG-->>WS: EngineFrame(60 FPS, weights[52])
-        WS->>PIPE: update_weights(latest)
+        WS->>PIPE: update_weights(latest, epoch)
     end
     loop 视频环（RENDER_FPS，默认 30）
         PIPE->>REN: render(latest_weights, pts=index*1000/fps)
@@ -276,8 +278,8 @@ sequenceDiagram
     TV->>CH: subscribe(video+audio) → WebRTC tracks
     CH-->>TV: 音画同步 RTP
     UP->>WS: {"type":"reset"}
-    WS->>ENG: reset()（epoch+1，清队列）
-    WS->>PIPE: reset()（清音频环、权重归零）
+    WS->>ENG: reset(epoch)（清队列、seq/pts 归零）
+    WS->>PIPE: reset(epoch)（清音频环、权重归 rest）
     WS->>CH: reset_media(epoch)（清空订阅队列）
 ```
 
@@ -286,6 +288,25 @@ sequenceDiagram
 - 引擎固定 60 FPS 产出 weights；渲染器默认 30 FPS（`RENDER_FPS` 可配），渲染时读取“最新权重”（latest-wins，不排队）。
 - 没有订阅者时默认跳过渲染以节省 CPU（`RENDER_WHEN_IDLE=false`），音频时间轴仍按实时推进，保证新订阅者接入后 A/V 不漂移。
 - 非 `reset` 的常规停止通过 `end` 触发引擎尾帧（`MOCK_TAIL_PADDING_MS`，默认 300ms）。
+- 每次 `reset` 由 `SessionContext` 生成唯一的 `epoch`，并依次传给 `MediaChannel.reset_media(epoch)`、`HeadlessPipeline.reset(epoch)`、`A2FEngine.reset(epoch)`；三者不各自维护计数器（§11.3 I1）。
+
+### 6.1 管线 2 的 3D 渲染方案（阶段 4）
+
+管线 2 必须真正渲染**任意带 52 个 ARKit morph target 的 `.glb` 模型**，因此不能用 2D 绘图库冒充 3D 渲染。阶段 4 的选型如下：
+
+| 角色 | 实现 | 说明 |
+|---|---|---|
+| **主方案（验收路径）** | `HeadlessBrowserRenderer`：**Playwright + Headless Chromium** 加载 `web/` 中与 `/workbench` 共用的 Three.js 内核 | 复用同一套 glTF 加载、ARKit morph target 映射、光照/相机/材质逻辑，保证工作台预览与推流画面**像素级一致**；页面以 `?render=headless` 模式启动，通过 WebSocket/`page.evaluate` 接收 weights，按 `RENDER_FPS` 用 `page.screenshot()`（或 CDP `Page.startScreencast`）取 RGB 帧 |
+| **云端加速方案（可选）** | `OffscreenGLRenderer`：EGL/OSMesa + moderngl（或 PyRender/Trimesh）离屏渲染 | AutoDL 上可用 EGL 直接占用 GPU 离屏绘制；帧率更高、无浏览器开销；与主方案共用 `BaseRenderer`，按配置切换 |
+| **本地轻量方案（仅测试）** | `MockRenderer`：Pillow 风格化 2D 人脸 | 只用于无 Chromium/无 GPU 的单元测试与 CI 冒烟；**不作为验收渲染路径**，也不解析 glTF 几何，仅按 weights 画示意画面 |
+
+三者都实现 [BaseRenderer](../src/pipeline/base.py)，`HeadlessPipeline` 只依赖该抽象，因此：
+
+- 本地开发默认 `RENDER_BACKEND=mock`（无需 Chromium）保证 `pytest` 可跑；
+- 验收/演示使用 `RENDER_BACKEND=browser`，真正渲染上传的 `.glb`；
+- AutoDL 上可选 `RENDER_BACKEND=offscreen` 提升吞吐。
+
+约束：Chromium/Playwright 与离屏 GL 都运行在**独立线程或子进程**中（Playwright 自带事件循环，GL 上下文绑定线程），不得阻塞主事件循环；每帧必须携带 `update_weights(..., epoch)` 传入的 `epoch`，并在 `reset(epoch)` 后丢弃旧帧。
 
 ---
 
@@ -358,7 +379,7 @@ flowchart LR
 | 视频广播（每订阅者） | `MediaChannel` | `RTC_VIDEO_QUEUE_SIZE=8`（约 133ms@60） | 丢最旧 | `video.dropped` |
 | 音频广播（每订阅者） | `MediaChannel` | `RTC_AUDIO_QUEUE_SIZE=32`（640ms） | 丢最旧 | `audio.dropped` |
 | 下行 blendshape | `/ws/audio` 发送任务 | 不排队（最多 1 帧在途） | epoch 丢弃 | `frames_dropped` |
-| 渲染任务 | `HeadlessPipeline` | latest-wins（1 个权重快照） | 覆盖 | `render_skipped` |
+| 渲染任务 | `HeadlessPipeline` | latest-wins（每帧仅 1 个「weights + epoch」快照） | 覆盖 | `render_skipped` |
 | WebSocket 单条消息 | `/ws/audio` | `WS_MAX_MESSAGE_BYTES=1MiB` | 拒绝并关闭 | `ws_errors_total` |
 | 会话 / 订阅者 | 服务端 | `MAX_SESSIONS=32` / `MAX_SUBSCRIBERS_PER_CHANNEL=16` | 拒绝新建 | `session_rejected` |
 
@@ -380,7 +401,7 @@ flowchart TB
     subgraph POOL["ThreadPoolExecutor（有界，默认 2~8 线程）"]
         INFER["引擎推理"]
         RESAMPLE["大包重采样"]
-        RENDER["无头渲染（Pillow）"]
+        RENDER["无头浏览器渲染<br/>Playwright + Chromium"]
     end
     WSIN -->|"feed_audio"| INFER
     INFER -->|"EngineFrame"| SEND
@@ -411,10 +432,10 @@ sequenceDiagram
     participant CH as MediaChannel
 
     C->>RX: {"type":"reset"}
-    RX->>S: epoch += 1（先失效旧帧）
-    RX->>E: reset()：清输入环形缓冲、seq/pts/t0 归零、后端状态重置
-    RX->>P: reset()：清 48k 音频环、权重归 rest
-    RX->>CH: reset_media(epoch)：清空所有订阅者队列
+    RX->>S: reset()：epoch += 1（会话是 epoch 唯一事实来源）
+    RX->>CH: reset_media(epoch)：清空所有订阅者队列（两条管线都走这里）
+    RX->>P: reset(epoch)：清 48k 音频环、权重归 rest（仅管线 2）
+    RX->>E: reset(epoch)：清输入环形缓冲、seq/pts/t0 归零、后端状态重置
     Note over RX,E: 不等待正在执行的推理；旧 epoch 帧由发送任务直接丢弃
     RX-->>C: reset_ack {epoch}
     Note over RX: 后续帧 seq 从 0 开始、pts_ms 从 0 开始
@@ -424,16 +445,18 @@ sequenceDiagram
 
 | 组件 | 需要清理的内容 | 方式 | 复杂度 |
 |---|---|---|---|
-| `A2FEngine` | 输入环形缓冲、平滑状态、`seq`/`pts`/`t0` | `ring.clear()` + 状态归位；`epoch += 1` | O(缓冲块数)，缓冲有上限 |
+| `SessionContext` | epoch 计数器 | `epoch += 1`，并把同一个值推给所有协作者 | O(1) |
+| `A2FEngine` | 输入环形缓冲、平滑状态、`seq`/`pts`/`t0` | `reset(epoch)`：`ring.clear()` + 状态归位 + 采用传入 epoch | O(缓冲块数)，缓冲有上限 |
 | `/ws/audio` 发送任务 | 无独立队列，仅在途 1 帧 | 比较 `frame.epoch != session.epoch` → 丢弃 | O(1) |
-| `HeadlessPipeline` | 48k 音频环、最新权重 | `ring.clear()` + `weights = rest` | O(1) |
-| `MediaChannel` | 每个订阅者的视频/音频队列 | `Broadcaster.clear()` 遍历订阅者 | O(订阅者数)，队列有上限 |
+| `HeadlessPipeline` | 48k 音频环、最新「weights + epoch」快照 | `reset(epoch)`：`ring.clear()` + `weights = rest` | O(1) |
+| `MediaChannel` | 每个订阅者的视频/音频队列 | `reset_media(epoch)` → `Broadcaster.clear()` 遍历订阅者 | O(订阅者数)，队列有上限 |
 | 订阅端 Track | 旧 PTS 节奏 | 以 reset 后首个包重新锚定 | O(1) |
 | 客户端 | 插值状态/序列号 | 收到 `reset_ack` 后重置；丢弃 epoch 更小的帧 | O(1) |
 
 ### 11.3 不变量（实现阶段必须遵守）
 
-- **I1**：所有帧/包都携带 `epoch`；epoch 小于当前值的产物一律丢弃。
+- **I1**：所有帧/包（`EngineFrame`、`RenderFrame`、`VideoPacket`、`AudioPacket`、`BlendshapeFrame`）都携带 `epoch`；epoch 小于当前值的产物一律丢弃。
+- **I1a**：`epoch` 由 `SessionContext` 独占维护；`BaseA2FEngine.reset(epoch)`、`HeadlessMediaPipeline.reset(epoch)`、`MediaChannel.reset_media(epoch)` 都接收显式参数，任何组件不得自增计数器。
 - **I2**：`reset()` 不等待在途推理；引擎只能在短暂的状态锁内完成清理（推理在锁外执行），因此 reset 延迟与 `MOCK_INFER_LATENCY_MS` 无关。
 - **I3**：reset 后 `seq`、`pts_ms` 从 0 重新开始；`reset_ack` 是客户端重置本地状态的唯一信号。
 - **I4**：清空动作全部是“丢引用”，不允许逐帧排空；所有队列都有硬上限，因此最坏耗时可控。
@@ -465,26 +488,40 @@ sequenceDiagram
 | `feed_audio(pcm) -> int` | 任意包长；返回接受的单声道样本数；有界缓冲 |
 | `end_stream()` | 触发尾部零填充（默认 300ms）与 `is_final` |
 | `read_frame() -> EngineFrame \| None` | 拉取下一帧；结束后返回 `None` |
-| `reset()` | 清缓冲、epoch+1、`seq/pts` 归零；不等待推理 |
+| `reset(epoch)` | 采用会话传入的 epoch；清缓冲、`seq/pts` 归零；不等待推理、不自增计数 |
 | `aclose()` | 幂等释放线程 / CUDA / TRT 引擎 |
 | `stats()` | 队列、丢弃、推理耗时等指标 |
 
-`MockA2FEngine` 与 `RealA2FEngine` 都在阶段 2/5 实现该接口，上层无感知。
+`MockA2FEngine`（阶段 2）与 `RealA2FEngine`（阶段 5）都实现该接口，上层无感知。`EngineFrame.epoch` 必须等于最近一次 `reset(epoch)` 收到的值。
 
 ### 12.2 `BaseRenderer`（[src/pipeline/base.py](../src/pipeline/base.py)）
 
-`width` / `height` / `fps` / `render(weights, pts_ms) -> RenderFrame` / `aclose()` / `stats()`。
-渲染在 `TaskExecutor` 中执行；`RenderFrame` 为紧凑 RGB24 + `pts_ms`。
+`width` / `height` / `fps` / `render(weights, pts_ms, epoch) -> RenderFrame` / `aclose()` / `stats()`。
+
+阶段 4 提供三个实现，均遵循该抽象（详见 §6.1）：
+
+| 实现 | 用途 | 3D 能力 |
+|---|---|---|
+| `HeadlessBrowserRenderer` | **验收/演示主方案**：Playwright + Headless Chromium 复用 `web/` 的 Three.js 内核 | ✅ 真正渲染 `.glb` + 52 morph target，与 `/workbench` 画面一致 |
+| `OffscreenGLRenderer` | AutoDL GPU 加速（EGL/OSMesa 离屏） | ✅ 真实 3D，无浏览器开销 |
+| `MockRenderer` | 本地单元测试 / CI 冒烟（无 Chromium、无 GPU） | ⚠️ 仅示意画面，不解析 glTF 几何，不参与验收 |
+
+所有实现都把渲染工作放在独立线程/子进程；`RenderFrame` 为紧凑 RGB24 + `pts_ms` + `epoch`。
 
 ### 12.3 `SessionContext`（[src/core/session.py](../src/core/session.py)）
 
-字段：`session_id`、`channel`、`sample_rate`、`channels`、`render_mode`、`engine`、`model_id`、`model_path`、`emotion_params`、`stats`、`headless`、`epoch`、`released`。
-方法：`reset() -> SessionResetResult`、`aclose()`（幂等）、`snapshot()`、`touch()`、`last_activity/created_at` 属性。
-`reset()` 的调用顺序与 100ms 预算是契约的一部分（§11）。
+字段：`session_id`、`channel`、`sample_rate`、`channels`、`render_mode`、`engine`、`model_id`、`model_path`、`emotion_params`、`stats`、`headless`、`media_channel`、`epoch`、`released`。
+
+- `epoch` 是**唯一事实来源**：`reset()` 自增一次，然后依次以该值调用 `media_channel.reset_media(epoch)`（两条管线共用，管线 1 注入 RTC 频道、管线 2 注入无头发布频道）、`headless.reset(epoch)`（仅管线 2）、`engine.reset(epoch)`。
+- `media_channel` 的类型是 `src.core.session.MediaResetter` 轻量协议（`reset_media(epoch) -> MediaResetReport`），`MediaChannel` 结构性满足它，因此 `src.core` 运行时**不导入** `src.rtc`。
+- 方法：`reset() -> SessionResetResult`（含 `channel_reset`、`cleared_video_packets`、`cleared_audio_packets`、`subscribers_cleared`）、`aclose()`（幂等）、`snapshot()`、`touch()`、`last_activity/created_at` 属性。
+- `SessionStats.touch()` 每次调用都无条件刷新 `last_activity_at`，空闲回收依据它而不是首帧时间。
+- `reset()` 的调用顺序与 100ms 预算是契约的一部分（§11）。
 
 ### 12.4 媒体总线（[src/rtc/base.py](../src/rtc/base.py)）
 
 `MediaChannel` 暴露 `video/audio` 两个 `MediaBroadcaster`、`subscribe()/unsubscribe()`、`set_publisher()/clear_publisher()`、`reset_media(epoch)`、`elapsed_ms()`、`stats()`。
+`reset_media(epoch)` 清空所有订阅者队列并返回 `MediaResetReport`（类型定义在 `src/core/media.py`，避免循环依赖）。
 `SignalingHub`/`SignalingPeer` 只依赖 `MediaChannel`，不依赖任何引擎或渲染实现。
 
 ---
@@ -530,7 +567,7 @@ mypy                              -> Success: no issues found in 19 source files
 
 - 阶段 2：`MockA2FEngine` 实现、音频分块/环形缓冲、`/ws/audio` 服务、单元测试与压测脚本、`/health` `/metrics` 的实际返回。
 - 阶段 3：`/workbench`、`/tv`、Three.js 前端、aiortc 信令与浏览器中继。
-- 阶段 4：无头渲染器实现、音画合流、端到端推流脚本与资源泄漏验证。
+- 阶段 4：无头渲染器实现（Playwright + Headless Chromium 复用 Three.js 内核，本地测试用 MockRenderer）、音画合流、端到端推流脚本与资源泄漏验证。
 - 阶段 5：`RealA2FEngine`、AutoDL 环境自检与安装脚本、README/REVIEW 文档完善。
 
 所有 `TODO(VERIFY_ON_CLOUD)` 将在相应实现落地时加入代码，并在 [REVIEW_NOTES.md](../REVIEW_NOTES.md) 中维护“文件:行号 + 核对项”索引。

@@ -15,7 +15,7 @@ from configs.arkit import (
     ARKIT_BLENDSHAPE_NAMES,
     ARKIT_BLENDSHAPE_SET,
 )
-from src.core.media import AudioPacket, VideoPacket
+from src.core.media import AudioPacket, MediaResetReport, VideoPacket
 from src.core.session import SessionContext, SessionStats
 from src.engine.base import BaseA2FEngine
 from src.pipeline.base import BaseRenderer, BaseStreamPublisher, HeadlessMediaPipeline, RenderFrame
@@ -226,11 +226,40 @@ def test_media_packets_validate_shape() -> None:
         AudioPacket(pcm=b"\x00\x00" * 4, sample_rate=48000, pts_ms=0.0, channels=3)
 
 
+def test_media_packets_carry_epoch() -> None:
+    video = VideoPacket(width=2, height=2, rgb=b"\x00" * 12, pts_ms=0.0, epoch=3)
+    audio = AudioPacket(pcm=b"\x00\x00" * 8, sample_rate=48000, pts_ms=0.0, epoch=3)
+    assert video.epoch == 3
+    assert audio.epoch == 3
+    assert VideoPacket(width=1, height=1, rgb=b"\x00" * 3, pts_ms=0.0).epoch == 0
+    with pytest.raises(ValueError):
+        VideoPacket(width=1, height=1, rgb=b"\x00" * 3, pts_ms=0.0, epoch=-1)
+    with pytest.raises(ValueError):
+        AudioPacket(pcm=b"\x00\x00", sample_rate=48000, pts_ms=0.0, epoch=-1)
+
+
+def test_media_reset_report_validation() -> None:
+    report = MediaResetReport(
+        epoch=2, cleared_video_packets=4, cleared_audio_packets=8, subscribers_cleared=1
+    )
+    assert report.epoch == 2
+    assert report.cleared_audio_packets == 8
+    assert MediaResetReport(epoch=0).subscribers_cleared == 0
+    with pytest.raises(ValueError):
+        MediaResetReport(epoch=-1)
+    with pytest.raises(ValueError):
+        MediaResetReport(epoch=0, cleared_video_packets=-1)
+
+
 def test_render_frame_validate_shape() -> None:
-    frame = RenderFrame(width=2, height=2, rgb=b"\x00" * 12, pts_ms=16.0)
+    frame = RenderFrame(width=2, height=2, rgb=b"\x00" * 12, pts_ms=16.0, epoch=5)
     assert frame.pts_ms == 16.0
+    assert frame.epoch == 5
+    assert RenderFrame(width=2, height=2, rgb=b"\x00" * 12, pts_ms=0.0).epoch == 0
     with pytest.raises(ValueError):
         RenderFrame(width=4, height=4, rgb=b"\x00" * 12, pts_ms=0.0)
+    with pytest.raises(ValueError):
+        RenderFrame(width=2, height=2, rgb=b"\x00" * 12, pts_ms=0.0, epoch=-1)
 
 
 def test_abstract_interface_surface() -> None:
@@ -273,22 +302,59 @@ def test_abstract_interface_surface() -> None:
     }.issubset(protocol_attrs)
 
 
-def test_session_stats_ttff() -> None:
+def test_session_stats_ttff_and_activity() -> None:
     stats = SessionStats(started_at=10.0)
     ttff = stats.record_frame(seq=0, now=10.123)
     assert ttff == pytest.approx(123.0)
+    assert stats.last_activity_at == pytest.approx(10.123)
     stats.record_audio(640, 1)
     assert stats.audio_bytes_in == 640
     assert stats.audio_chunks_in == 1
     assert stats.snapshot()["last_seq"] == 0
 
 
+def test_session_touch_updates_every_call() -> None:
+    stats = SessionStats(started_at=5.0)
+    stats.record_frame(seq=0, now=5.5)
+    assert stats.last_frame_at == pytest.approx(5.5)
+    first_touch = stats.last_activity_at
+
+    stats.touch(now=9.0)
+    assert stats.last_activity_at == pytest.approx(9.0)
+    assert stats.last_activity_at != first_touch
+
+    # a second touch must move the timestamp forward again, not be ignored
+    stats.touch(now=12.0)
+    assert stats.last_activity_at == pytest.approx(12.0)
+
+    # frames must not freeze activity when last_frame_at is already set
+    stats.record_frame(seq=1, now=13.0)
+    assert stats.last_activity_at == pytest.approx(13.0)
+    assert stats.last_frame_at == pytest.approx(13.0)
+
+
+def test_session_last_activity_prefers_latest_touch() -> None:
+    session = SessionContext(
+        session_id="s1",
+        channel="c1",
+        sample_rate=16000,
+        channels=1,
+        render_mode="none",
+        engine=cast(BaseA2FEngine, _FakeEngine()),
+    )
+    session.stats.started_at = 1.0
+    session.stats.record_frame(seq=0, now=2.0)
+    assert session.last_activity == pytest.approx(2.0)
+    session.stats.touch(now=7.5)
+    assert session.last_activity == pytest.approx(7.5)
+
+
 class _FakeEngine:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def reset(self) -> None:
-        self.calls.append("engine.reset")
+    async def reset(self, epoch: int) -> None:
+        self.calls.append(f"engine.reset:{epoch}")
 
     async def aclose(self) -> None:
         self.calls.append("engine.aclose")
@@ -297,18 +363,19 @@ class _FakeEngine:
 class _FakeHeadless:
     def __init__(self, engine: _FakeEngine) -> None:
         self.calls = engine.calls
+        self.weight_epochs: list[int] = []
 
     async def start(self) -> None:
         self.calls.append("headless.start")
 
-    def update_weights(self, weights: Any, pts_ms: float) -> None:
-        pass
+    def update_weights(self, weights: Any, pts_ms: float, epoch: int) -> None:
+        self.weight_epochs.append(epoch)
 
     async def push_audio(self, pcm: bytes, sample_rate: int, channels: int) -> None:
         pass
 
-    async def reset(self) -> None:
-        self.calls.append("headless.reset")
+    async def reset(self, epoch: int) -> None:
+        self.calls.append(f"headless.reset:{epoch}")
 
     async def aclose(self) -> None:
         self.calls.append("headless.aclose")
@@ -317,40 +384,110 @@ class _FakeHeadless:
         return {"type": "fake"}
 
 
-def test_session_reset_contract_order_and_epoch() -> None:
-    engine = _FakeEngine()
-    headless = _FakeHeadless(engine)
-    session = SessionContext(
+class _FakeChannel:
+    def __init__(self, engine: _FakeEngine) -> None:
+        self.calls = engine.calls
+        self.epochs: list[int] = []
+
+    def reset_media(self, epoch: int) -> MediaResetReport:
+        self.epochs.append(epoch)
+        self.calls.append(f"channel.reset_media:{epoch}")
+        return MediaResetReport(
+            epoch=epoch,
+            cleared_video_packets=2,
+            cleared_audio_packets=3,
+            subscribers_cleared=1,
+        )
+
+
+def _session(
+    engine: _FakeEngine,
+    headless: _FakeHeadless | None = None,
+    channel: _FakeChannel | None = None,
+    render_mode: str = "headless",
+) -> SessionContext:
+    return SessionContext(
         session_id="s1",
         channel="c1",
         sample_rate=16000,
         channels=1,
-        render_mode="headless",
+        render_mode=cast(Any, render_mode),
         engine=cast(BaseA2FEngine, engine),
-        headless=cast(HeadlessMediaPipeline, headless),
+        headless=cast(HeadlessMediaPipeline | None, headless),
+        media_channel=channel,
     )
+
+
+def test_session_reset_pushes_epoch_to_all_collaborators() -> None:
+    engine = _FakeEngine()
+    headless = _FakeHeadless(engine)
+    channel = _FakeChannel(engine)
+    session = _session(engine, headless, channel)
+
     result = asyncio.run(session.reset())
+
     assert result.epoch == 1
     assert session.epoch == 1
     assert result.engine_reset is True
     assert result.media_cleared is True
+    assert result.channel_reset is True
+    assert result.cleared_video_packets == 2
+    assert result.cleared_audio_packets == 3
+    assert result.subscribers_cleared == 1
     assert result.elapsed_ms >= 0.0
-    assert engine.calls == ["headless.reset", "engine.reset"]
+    # media channel -> headless -> engine, all with the session-owned epoch
+    assert engine.calls == [
+        "channel.reset_media:1",
+        "headless.reset:1",
+        "engine.reset:1",
+    ]
+    assert channel.epochs == [1]
     assert session.stats.resets == 1
+
+
+def test_session_reset_without_headless_still_clears_channel() -> None:
+    """Pipeline 1 has a channel but no headless pipeline."""
+    engine = _FakeEngine()
+    channel = _FakeChannel(engine)
+    session = _session(engine, headless=None, channel=channel, render_mode="none")
+
+    result = asyncio.run(session.reset())
+
+    assert result.media_cleared is True
+    assert result.channel_reset is True
+    assert engine.calls == ["channel.reset_media:1", "engine.reset:1"]
+
+
+def test_session_reset_without_channel_reports_no_channel_reset() -> None:
+    engine = _FakeEngine()
+    headless = _FakeHeadless(engine)
+    session = _session(engine, headless=headless, channel=None)
+
+    result = asyncio.run(session.reset())
+
+    assert result.channel_reset is False
+    assert result.cleared_video_packets == 0
+    assert engine.calls == ["headless.reset:1", "engine.reset:1"]
+
+
+def test_session_reset_epoch_increments_monotonically() -> None:
+    engine = _FakeEngine()
+    channel = _FakeChannel(engine)
+    session = _session(engine, headless=None, channel=channel, render_mode="none")
+
+    asyncio.run(session.reset())
+    asyncio.run(session.reset())
+    third = asyncio.run(session.reset())
+
+    assert third.epoch == 3
+    assert channel.epochs == [1, 2, 3]
+    assert session.stats.resets == 3
 
 
 def test_session_aclose_is_idempotent() -> None:
     engine = _FakeEngine()
     headless = _FakeHeadless(engine)
-    session = SessionContext(
-        session_id="s1",
-        channel="c1",
-        sample_rate=16000,
-        channels=1,
-        render_mode="headless",
-        engine=cast(BaseA2FEngine, engine),
-        headless=cast(HeadlessMediaPipeline, headless),
-    )
+    session = _session(engine, headless=headless)
     asyncio.run(session.aclose())
     asyncio.run(session.aclose())
     assert engine.calls == ["headless.aclose", "engine.aclose"]

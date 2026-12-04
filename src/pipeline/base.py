@@ -27,6 +27,7 @@ class RenderFrame:
     height: int
     rgb: bytes
     pts_ms: float
+    epoch: int = 0
 
     def __post_init__(self) -> None:
         if self.width <= 0 or self.height <= 0:
@@ -35,6 +36,8 @@ class RenderFrame:
             raise ValueError("rgb payload does not match the frame dimensions")
         if self.pts_ms < 0:
             raise ValueError("pts_ms must be non-negative")
+        if self.epoch < 0:
+            raise ValueError("epoch must be non-negative")
 
 
 class BaseRenderer(ABC):
@@ -56,8 +59,12 @@ class BaseRenderer(ABC):
     def fps(self) -> int: ...
 
     @abstractmethod
-    async def render(self, weights: Mapping[str, float], pts_ms: float) -> RenderFrame:
-        """Render one frame; CPU work MUST run off the event loop."""
+    async def render(self, weights: Mapping[str, float], pts_ms: float, epoch: int) -> RenderFrame:
+        """Render one frame; CPU work MUST run off the event loop.
+
+        ``epoch`` must be copied into :class:`RenderFrame` so that the publisher
+        can drop frames produced before a barge-in.
+        """
 
     @abstractmethod
     async def aclose(self) -> None:
@@ -69,15 +76,22 @@ class BaseRenderer(ABC):
 
 
 class HeadlessMediaPipeline(Protocol):
-    """The part of pipeline 2 that :class:`src.core.session.SessionContext` uses."""
+    """The part of pipeline 2 that :class:`src.core.session.SessionContext` uses.
+
+    ``epoch`` is always supplied by the session (single source of truth); the
+    pipeline never keeps its own counter. ``update_weights`` tags the current
+    frames and ``reset(epoch)`` invalidates anything rendered before the bump.
+    """
 
     async def start(self) -> None: ...
 
-    def update_weights(self, weights: Mapping[str, float], pts_ms: float) -> None: ...
+    def update_weights(
+        self, weights: Mapping[str, float], pts_ms: float, epoch: int
+    ) -> None: ...
 
     async def push_audio(self, pcm: bytes, sample_rate: int, channels: int) -> None: ...
 
-    async def reset(self) -> None: ...
+    async def reset(self, epoch: int) -> None: ...
 
     async def aclose(self) -> None: ...
 

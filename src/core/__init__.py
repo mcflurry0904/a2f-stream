@@ -5,7 +5,7 @@ Runtime code may import this package; the package itself only imports
 """
 
 from src.core.execution import ExecutorSaturatedError, TaskExecutor
-from src.core.media import AudioPacket, VideoPacket
+from src.core.media import AudioPacket, MediaResetReport, VideoPacket
 from src.core.metrics import MetricsSink
 from src.core.queues import (
     STREAMING_DROP_POLICY,
@@ -15,6 +15,7 @@ from src.core.queues import (
 )
 from src.core.session import (
     EPOCH_START,
+    MediaResetter,
     SessionContext,
     SessionResetResult,
     SessionStats,
@@ -27,6 +28,8 @@ __all__ = [
     "BoundedQueue",
     "DropPolicy",
     "ExecutorSaturatedError",
+    "MediaResetReport",
+    "MediaResetter",
     "MetricsSink",
     "QueueSnapshot",
     "SessionContext",

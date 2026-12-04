@@ -4,10 +4,15 @@ A session owns exactly one engine, at most one headless media pipeline, and the
 counters exposed to ``/metrics``. Nothing in this module touches global state,
 so two sessions can never mix audio, weights or epochs.
 
-The engine and the headless pipeline are referenced through
-``TYPE_CHECKING`` imports on purpose: ``src.core`` must not import the concrete
-engine/pipeline packages at runtime, which keeps the dependency graph acyclic
-(see ``docs/ARCHITECTURE.md`` section "Layering").
+``SessionContext`` is the **single source of truth for ``epoch``**: engines and
+pipelines never keep their own counter, they receive the authoritative value on
+every ``reset(epoch)`` call. This prevents the session, the engine and the media
+channel from drifting apart after a barge-in.
+
+The engine, the headless pipeline and the media channel are referenced through
+structural protocols defined here, so ``src.core`` never imports
+``src.engine`` / ``src.pipeline`` / ``src.rtc`` at runtime (see
+``docs/ARCHITECTURE.md`` §3 "Layering").
 """
 
 from __future__ import annotations
@@ -15,8 +20,9 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping, Protocol, runtime_checkable
 
+from src.core.media import MediaResetReport
 from src.schemas.protocol import ChannelId, RenderMode, SessionId
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -26,6 +32,18 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 EPOCH_START = 0
 
 
+@runtime_checkable
+class MediaResetter(Protocol):
+    """Minimal channel surface needed to invalidate media on barge-in.
+
+    Implemented by ``src.rtc.base.MediaChannel``; declared here to keep the
+    dependency direction ``core <- rtc`` and to let tests inject a fake.
+    """
+
+    def reset_media(self, epoch: int) -> MediaResetReport:
+        """Drop every queued packet that belongs to an older epoch."""
+
+
 @dataclass
 class SessionStats:
     """Mutable per-session counters (single event-loop task owns writes)."""
@@ -33,6 +51,7 @@ class SessionStats:
     started_at: float = field(default_factory=time.monotonic)
     first_frame_at: float | None = None
     last_frame_at: float | None = None
+    last_activity_at: float | None = None
     frames_out: int = 0
     frames_dropped: int = 0
     audio_bytes_in: int = 0
@@ -41,9 +60,19 @@ class SessionStats:
     last_seq: int = -1
     ended: bool = False
 
+    def touch(self, now: float | None = None) -> None:
+        """Mark the session as active right now.
+
+        Must update unconditionally: a long-running stream keeps producing
+        frames, and the idle reaper compares against this value rather than
+        against the first frame timestamp.
+        """
+        self.last_activity_at = time.monotonic() if now is None else now
+
     def record_audio(self, byte_count: int, chunk_count: int = 1) -> None:
         self.audio_bytes_in += byte_count
         self.audio_chunks_in += chunk_count
+        self.touch()
 
     def record_frame(self, seq: int, now: float | None = None) -> float:
         """Record an emitted frame and return the time-to-first-frame in ms."""
@@ -53,6 +82,7 @@ class SessionStats:
         self.frames_out += 1
         self.last_seq = seq
         self.last_frame_at = stamp
+        self.touch(stamp)
         return (self.first_frame_at - self.started_at) * 1000.0
 
     def snapshot(self) -> dict[str, Any]:
@@ -62,8 +92,10 @@ class SessionStats:
             if self.first_frame_at is not None
             else None
         )
+        active_at = self.last_activity_at or self.last_frame_at or self.started_at
         return {
             "uptime_s": round(now - self.started_at, 3),
+            "idle_s": round(now - active_at, 3),
             "frames_out": self.frames_out,
             "frames_dropped": self.frames_dropped,
             "last_seq": self.last_seq,
@@ -83,6 +115,10 @@ class SessionResetResult:
     elapsed_ms: float
     media_cleared: bool
     engine_reset: bool
+    channel_reset: bool = False
+    cleared_video_packets: int = 0
+    cleared_audio_packets: int = 0
+    subscribers_cleared: int = 0
 
 
 @dataclass
@@ -100,6 +136,7 @@ class SessionContext:
     emotion_params: Mapping[str, float] = field(default_factory=dict)
     stats: SessionStats = field(default_factory=SessionStats)
     headless: "HeadlessMediaPipeline | None" = None
+    media_channel: MediaResetter | None = None
     epoch: int = EPOCH_START
     released: bool = False
 
@@ -109,40 +146,60 @@ class SessionContext:
 
     @property
     def last_activity(self) -> float:
-        return self.stats.last_frame_at or self.stats.started_at
+        return (
+            self.stats.last_activity_at
+            or self.stats.last_frame_at
+            or self.stats.started_at
+        )
 
     def touch(self) -> None:
-        if self.stats.last_frame_at is None:
-            self.stats.last_frame_at = time.monotonic()
+        self.stats.touch()
 
     async def reset(self) -> SessionResetResult:
         """Barge-in: invalidate the current epoch, clear buffers, reset state.
 
-        Order matters and is part of the contract:
+        ``SessionContext`` owns the epoch counter; the new value is pushed to
+        every collaborator so no component keeps a private counter. Order is
+        part of the contract:
 
-        1. bump ``epoch`` so every frame already in flight is identifiable,
-        2. reset the headless media pipeline (drops queued audio, rests the
-           face) when pipeline 2 is active,
-        3. reset the engine (clears the input ring, ``seq``/``pts_ms`` restart
-           at zero and the backend state is dropped).
+        1. bump ``epoch`` -- every frame/packet already in flight becomes
+           identifiable as stale (invariant I1),
+        2. clear the media channel queues (``reset_media``) -- runs for both
+           pipelines, because both publish into a ``MediaChannel``,
+        3. reset the headless pipeline (pipeline 2 only) with the same epoch,
+        4. reset the engine with the same epoch; ``seq``/``pts_ms`` restart at
+           zero and subsequent frames carry the new epoch.
 
         The method must complete inside the 100 ms budget from SPEC.md phase 2.
-        Implementations MUST NOT wait for an in-flight inference: they
-        invalidate by epoch instead.
+        It MUST NOT wait for an in-flight inference: the epoch check discards
+        that result instead.
         """
         started = time.monotonic()
         self.epoch += 1
         self.stats.resets += 1
+        epoch = self.epoch
+
+        report: MediaResetReport | None = None
+        if self.media_channel is not None:
+            report = self.media_channel.reset_media(epoch)
+
         media_cleared = False
         if self.headless is not None:
-            await self.headless.reset()
+            await self.headless.reset(epoch)
             media_cleared = True
-        await self.engine.reset()
+
+        await self.engine.reset(epoch)
+        self.stats.touch()
+
         return SessionResetResult(
-            epoch=self.epoch,
+            epoch=epoch,
             elapsed_ms=(time.monotonic() - started) * 1000.0,
-            media_cleared=media_cleared,
+            media_cleared=media_cleared or report is not None,
             engine_reset=True,
+            channel_reset=report is not None,
+            cleared_video_packets=report.cleared_video_packets if report else 0,
+            cleared_audio_packets=report.cleared_audio_packets if report else 0,
+            subscribers_cleared=report.subscribers_cleared if report else 0,
         )
 
     async def aclose(self) -> None:
