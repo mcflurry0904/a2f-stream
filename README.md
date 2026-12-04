@@ -10,13 +10,14 @@
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| 阶段 1 | 架构设计、协议契约与接口定义 | ✅ **已完成，等待评审** |
-| 阶段 2 | 后端核心引擎 + Mock 闭环 + 单元测试 | ⬜ 未开始（评审通过后进入） |
+| 阶段 1 | 架构设计、协议契约与接口定义 | ✅ 已通过评审 |
+| 阶段 2 | 后端核心引擎 + Mock 闭环 + 单元测试 | ✅ **已完成，等待验收** |
 | 阶段 3 | 管线 1 闭环（`/workbench` + `/tv` + WebRTC 信令） | ⬜ 未开始 |
 | 阶段 4 | 管线 2 闭环（无头渲染 + 音画合流推流） | ⬜ 未开始 |
 | 阶段 5 | AutoDL 真实引擎封装 + 部署脚本 + Review 文档 | ⬜ 未开始 |
 
-> 阶段 1 只交付**设计、契约与接口**，仓库中不包含阶段 2 起的业务实现。所有契约都可通过静态检查和契约测试验证。
+> 阶段 2 交付：`configs/`、`schemas/`、`src/core/`、`MockA2FEngine`、`/ws/audio` 服务、`/health`、`/metrics`、`tests/unit/`、`tests/test_stream_client.py`。
+> 阶段 3 的前端页面与 WebRTC 信令**尚未实现**（`/ws/rtc` 返回 404，`/workbench`、`/tv` 未挂载）。
 
 ---
 
@@ -46,13 +47,14 @@
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 
-# 架构自检：导入、无循环依赖、分层规则、ABC 完整性、类型注解、数据契约
+# 1) 单元测试（阶段 2 验收项）
+.venv\Scripts\python.exe -m pytest tests\unit\
+
+# 2) 实时推流压测：自动拉起服务端，实测 TTFT / FPS / reset 延迟 / health / metrics
+.venv\Scripts\python.exe tests\test_stream_client.py
+
+# 3) 架构与编码自检、严格类型检查
 .venv\Scripts\python.exe scripts\check_phase1.py
-
-# 契约测试
-.venv\Scripts\python.exe -m pytest
-
-# 严格类型检查
 .venv\Scripts\python.exe -m mypy
 ```
 
@@ -61,21 +63,34 @@ python -m venv .venv
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements-dev.txt
+pytest tests/unit/
+python tests/test_stream_client.py
 python scripts/check_phase1.py
-pytest
 mypy
 ```
+
+手动启动服务（阶段 2 提供 `/health`、`/metrics`、`/ws/audio`）：
+
+```powershell
+.venv\Scripts\python.exe -m src.main
+# 另开终端
+curl.exe http://127.0.0.1:6006/health
+curl.exe http://127.0.0.1:6006/metrics
+```
+
+> 阶段 2 尚未提供 `/ws/rtc`、`/workbench`、`/tv`（阶段 3 交付）。
 
 预期输出：
 
 ```text
-[PASS] imports (19 modules)
-[PASS] acyclic imports (22 edges, 20 runtime)
-[PASS] layering rules (20 runtime edges)
+[PASS] imports (31 modules)
+[PASS] acyclic imports (73 edges, 71 runtime)
+[PASS] layering rules (71 runtime edges)
 [PASS] abstract contracts (39 abstract members)
-[PASS] type annotations (88 callables)
+[PASS] type annotations (105 callables)
 [PASS] data contracts (52 ARKit names, epoch, ws/rtc models)
-[PASS] text encoding (34 files: UTF-8, no BOM, LF)
+[PASS] text encoding (55 files: UTF-8, no BOM, LF)
+[PASS] mock engine isolation (no CUDA/TensorRT imports)
 PHASE 1 CHECKS PASSED
 ```
 

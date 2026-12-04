@@ -27,7 +27,7 @@
 
 ## 2. 目录树
 
-### 2.1 阶段 1 实际结构（当前仓库）
+### 2.1 阶段 1 契约结构（阶段 2 未改动这些文件）
 
 ```text
 a2f-stream/
@@ -84,29 +84,30 @@ a2f-stream/
     └── models/                    # 阶段 3：示例 ARKit .glb
 ```
 
-### 2.2 阶段 2–5 将新增的实现文件（不改动阶段 1 契约）
+### 2.2 实现文件（✅ = 阶段 2 已交付，其余为后续阶段计划）
+
+> 当前仓库结构 = §2.1 的契约文件 + 本节所有标记 ✅ 的实现文件。
 
 ```text
 src/
-├── main.py                        # uvicorn 入口（阶段 3）
+├── main.py                        # uvicorn 入口 ✅ 阶段 2
 ├── api/
-│   ├── app.py                     # create_app / lifespan / 静态托管（阶段 3）
-│   ├── audio_ws.py                # /ws/audio（阶段 2）
+│   ├── app.py                     # create_app / lifespan ✅ 阶段 2（静态托管留待阶段 3）
+│   ├── audio_ws.py                # /ws/audio ✅ 阶段 2
 │   ├── rtc_ws.py                  # /ws/rtc（阶段 3）
-│   └── ops.py                     # /health /metrics /api/*（阶段 2）
+│   └── ops.py                     # /health /metrics /api/* ✅ 阶段 2
 ├── core/
-│   ├── audio.py                   # AudioChunker / AudioRingBuffer / 重采样（阶段 2）
-│   ├── clock.py                   # MediaClock / PTS（阶段 2）
-│   ├── executor.py                # ThreadPoolExecutor 实现（阶段 2）
-│   ├── metrics.py                 # MetricsRegistry 实现（阶段 2，保留协议）
-│   ├── models.py                  # .glb 沙箱解析与 ARKit 权重检测（阶段 2）
-│   └── session_manager.py         # 会话注册 / 上限 / 空闲回收（阶段 2）
+│   ├── audio.py                   # AudioChunker / AudioRingBuffer / 重采样 ✅ 阶段 2
+│   ├── clock.py                   # MediaClock / PTS ✅ 阶段 2
+│   ├── executor.py                # ThreadPoolExecutor 实现 ✅ 阶段 2
+│   ├── metrics.py                 # MetricsRegistry 实现 ✅ 阶段 2（保留协议）
+│   ├── models.py                  # .glb 沙箱解析与 ARKit 权重检测 ✅ 阶段 2
+│   └── session_manager.py         # 会话注册 / 上限 / 空闲回收 ✅ 阶段 2
 ├── engine/
-│   ├── streaming.py               # 有界缓冲 + 60 FPS 调度 + 尾帧（阶段 2）
-│   ├── mock.py                    # MockA2FEngine（阶段 2）
+│   ├── streaming.py               # 有界缓冲 + 60 FPS 调度 + 尾帧 ✅ 阶段 2
+│   ├── mock.py                    # MockA2FEngine ✅ 阶段 2
 │   ├── real.py                    # RealA2FEngine（阶段 5，延迟导入）
-│   └── factory.py                 # ENGINE_TYPE 选择（阶段 2）
-├── pipeline/
+│   └── factory.py                 # ENGINE_TYPE 选择 ✅ 阶段 2
 ├── pipeline/
 │   ├── headless.py                # HeadlessPipeline 编排（阶段 4）
 │   ├── renderer_browser.py        # HeadlessBrowserRenderer：Playwright + Chromium + Three.js（阶段 4 主方案）
@@ -123,11 +124,13 @@ web/
 ├── tv/index.html|app.js|styles.css             # 阶段 3
 └── shared/signaling.js                         # 阶段 3
 scripts/
+├── check_phase1.py                # 架构/编码/契约自检 ✅ 阶段 1–2
 ├── check_autodl_env.py            # 阶段 5
 ├── setup_autodl.sh                # 阶段 5
 └── make_demo_glb.py               # 阶段 3（生成 52 morph target 的示例模型）
 tests/
-├── test_stream_client.py          # 阶段 2 压测脚本（TTFT / FPS / reset 延迟）
+├── unit/                          # 契约 + 阶段 2 单元测试 ✅
+├── test_stream_client.py          # 阶段 2 压测脚本（TTFT / FPS / reset 延迟）✅
 └── test_headless_pipeline.py      # 阶段 4 端到端脚本
 assets/models/arkit_demo.glb       # 阶段 3 示例资产
 ```

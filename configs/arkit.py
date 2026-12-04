@@ -7,6 +7,7 @@ glTF morph targets by name.
 
 from __future__ import annotations
 
+import re
 from types import MappingProxyType
 
 # Apple ARFaceAnchor.BlendShapeLocation, 52 entries, stable order.
@@ -99,3 +100,35 @@ def normalize_target_name(name: str) -> str:
 ARKIT_NORMALIZED_LOOKUP: MappingProxyType[str, str] = MappingProxyType(
     {normalize_target_name(name): name for name in ARKIT_BLENDSHAPE_NAMES}
 )
+
+#: Prefixes used by common exporters, e.g. ``ARKit_jawOpen`` / ``blendShape1.x``.
+_EXPORT_PREFIX = re.compile(r"(?:arkit|blendshape|morph|target|bs)\d*")
+
+_CANONICAL_BY_LENGTH: tuple[tuple[str, str], ...] = tuple(
+    sorted(ARKIT_NORMALIZED_LOOKUP.items(), key=lambda item: len(item[0]), reverse=True)
+)
+
+
+def match_arkit_target(name: str) -> str | None:
+    """Map a glTF morph target name onto a canonical ARKit name.
+
+    Accepts exact normalized matches (``jaw_open``, ``JawOpen``) and the common
+    exporter prefixes (``ARKit_jawOpen``, ``blendShape1.mouthSmileLeft``). Only
+    known prefix words are stripped so unrelated targets are never silently
+    mapped onto an ARKit name.
+    """
+    normalized = normalize_target_name(name)
+    if not normalized:
+        return None
+    direct = ARKIT_NORMALIZED_LOOKUP.get(normalized)
+    if direct is not None:
+        return direct
+    for canonical_norm, canonical in _CANONICAL_BY_LENGTH:
+        if len(normalized) <= len(canonical_norm):
+            continue
+        if not normalized.endswith(canonical_norm):
+            continue
+        prefix = normalized[: len(normalized) - len(canonical_norm)]
+        if _EXPORT_PREFIX.fullmatch(prefix):
+            return canonical
+    return None

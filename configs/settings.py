@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     engine_type: Literal["mock", "real"] = "mock"
     engine_fps: int = Field(default=60, ge=1, le=240)
     engine_max_queue_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+    # Final busy-wait used to hit the 60 FPS grid despite coarse OS timers.
+    engine_spin_wait_ms: float = Field(default=2.0, ge=0.0, le=10.0)
     mock_infer_latency_ms: float = Field(default=5.0, ge=0.0, le=2000.0)
     mock_blink_interval_s: float = Field(default=4.0, ge=0.5, le=60.0)
     mock_jaw_gain: float = Field(default=7.0, ge=0.5, le=40.0)

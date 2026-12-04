@@ -51,6 +51,7 @@ class ErrorCode(StrEnum):
     FRAME_TOO_LARGE = "frame_too_large"
     BAD_MESSAGE = "bad_message"
     ALREADY_STARTED = "already_started"
+    NOT_IMPLEMENTED = "not_implemented"
     INTERNAL_ERROR = "internal_error"
     BAD_SIGNALING = "bad_signaling"
     ROLE_MISMATCH = "role_mismatch"

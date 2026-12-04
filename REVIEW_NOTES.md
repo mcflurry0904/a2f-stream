@@ -2,7 +2,7 @@
 
 > 本文件按 AGENT.md §3.2 要求维护：关键架构权衡、接口清单、`TODO(VERIFY_ON_CLOUD)` 索引、自测结果与验收对照。
 >
-> 当前阶段：**1（架构设计、协议契约与接口定义）**。仓库中不包含阶段 2+ 的业务实现。
+> 当前阶段：**2（后端核心引擎 + Mock 闭环 + 单元测试）已完成，等待验收**。阶段 3 的前端与 WebRTC 信令尚未实现。
 
 ---
 
@@ -215,8 +215,84 @@
 
 ---
 
-## 8. 进入阶段 2 的前置条件
+## 8. 进入阶段 3 的前置条件
 
-- 本文 §6 的问题得到明确答复（或确认按当前假设执行）；
-- 用户明确回复“通过”（AGENT.md §3.1 要求）；
-- 阶段 2 的验收基线保持不变：`pytest tests/unit/` 100% 通过、`test_stream_client.py` 58–62 FPS、reset ≤ 100ms、`/health` 与 `/metrics` 返回合法 JSON。
+- 阶段 2 验收通过（用户在收到 `pytest tests/unit/`、`test_stream_client.py`、`/health`、`/metrics` 实测输出后明确回复“通过”）；
+- 阶段 3 只在其后开始：`web/workbench`、`web/tv`、`/ws/rtc` 信令与 `MediaChannel` 实现。
+
+---
+
+## 9. 阶段 2 实现与自测（2026-12-04）
+
+> 范围：`configs/`、`src/schemas/`、`src/core/`、`MockA2FEngine`、`/ws/audio`、`/health`、`/metrics`、`tests/unit/`、`tests/test_stream_client.py`。
+> 未实现（按阶段边界）：`/ws/rtc`、`web/workbench`、`web/tv`、`MediaChannel`/轨道/中继、无头渲染与推流。
+
+### 9.1 自测结果
+
+| 命令 | 结果 |
+|---|---|
+| `python scripts/check_phase1.py` | 8 项 PASS（31 模块可导入；73 导入边 / 71 运行时边无环；0 分层违规；105 个可调用对象全注解；55 个文本文件 UTF-8/无 BOM/LF；mock 引擎未导入任何 GPU 模块） |
+| `pytest tests/unit/` | **89 passed**（契约 29 + 阶段 2 新增 60） |
+| `mypy`（strict + pydantic 插件） | `Success: no issues found in 31 source files` |
+| `python tests/test_stream_client.py` | 10 项检查全部 PASS：TTFT **3.3–6.4 ms**、稳态 **60.00–60.17 FPS**、帧间隔 p50 **16.66 ms** / p90 **16.90 ms**、reset 延迟 **0.34–0.39 ms**、reset 后 `seq=0/epoch=1`、PTS 误差 0 |
+| `GET /health` | `200 {"status":"ok","phase":2,"engine_type":"mock","sessions_active":0,"data_dir_writable":true,...}` |
+| `GET /metrics` | `200`，包含 counters / gauges / timings / runtime / sessions（见 §9.5 实测片段） |
+| 阶段边界 | `/ws/rtc`、`/workbench/`、`/tv/` 均返回 `404`（阶段 3 交付） |
+
+### 9.2 关键实现决策
+
+1. **引擎与时间轴**：`StreamingA2FEngine` 统一负责有界环形缓冲（`ENGINE_MAX_QUEUE_SECONDS=2s`，丢最旧）、60 FPS 墙钟节奏（`deadline = t0 + seq/fps`）、尾部零填充（`MOCK_TAIL_PADDING_MS`）与 `end` 后的 `is_final`。
+2. **epoch 只有一份**：引擎 `reset(epoch)` 只“采用”会话给的值；`read_frame` 在推理返回后再次比对 `self._epoch != epoch`，不一致则丢弃结果并重算，保证打断后首帧 `seq=0/pts=0/epoch=新值`，且不等待在途推理（单测以 250 ms 推理验证 reset < 100 ms）。
+3. **推理与重采样离开事件循环**：`MediaExecutor`（`ThreadPoolExecutor`）承载 `_infer`、大包 PCM 解码与重采样；`MOCK_INFER_LATENCY_MS` 用线程内 `sleep` 模拟真实推理延迟。
+4. **Mock 表现确定性**：眨眼相位由**媒体时间**（`pts_ms`）而非墙钟推导，`reset` 后重新播种；RMS→`tanh(gain·level)` 驱动 `jawOpen`，攻击/释放系数分别为 0.42/0.12，避免抖动。
+5. **WebSocket 读写分离**：发送任务只读取引擎帧并按 `epoch` 过滤；接收任务处理控制指令与 PCM。二者共用一把发送锁，`reset_ack` 不会与帧写出交错破坏 JSON。
+6. **协议边界**：`render_mode="headless"` 在阶段 2 返回 `error(not_implemented)`；模型解析统一走 `src/core/models.py` 沙箱（拒绝绝对路径/盘符/`..`/非 `.glb`），`started` 回填 `morph_targets_found/missing`。
+7. **可观测性**：`/metrics` 输出 `blendshape_frames_total`、`audio_bytes_in_total`、`reset_commands_total`、`end_commands_total`、`ws_ttff_ms`、`reset_latency_ms`、`sessions_active`、`ws_audio_active` 等；`/api/sessions` 附带引擎统计（队列丢弃、尾帧、迟到帧）。
+8. **资源释放**：连接 `finally` 中取消发送任务 → 注销会话 → `SessionContext.aclose()`（幂等关闭引擎）；应用 `lifespan` 关闭时回收全部会话与线程池；后台 sweeper 每 10 s 清理超时空闲会话。
+9. **时钟精度（本轮实测发现）**：Windows 上 `time.monotonic()` 只有 ~65 Hz，导致服务端 TTFF/reset 指标恒为 0、`asyncio.sleep` 抖动最高 16 ms、帧间隔 p90 达 27.9 ms。改为 `time.perf_counter()` + 进程级 `timeBeginPeriod(1)`（Windows 10 2004+ 仅影响本进程）+ `ENGINE_SPIN_WAIT_MS=2` 尾部精调后，帧间隔 p50 **16.66 ms** / p90 **16.90 ms**，服务端可测出 0.01 ms 级 reset 延迟。该处理在 Linux/AutoDL 上自动退化（`timeBeginPeriod` 为 no-op）。
+
+### 9.5 实测输出片段
+
+```text
+$ python tests/test_stream_client.py
+started             : fps=60 arkit=52 engine=mock
+audio pushed        : 6.02 s (301 chunks of 20 ms)
+TTFT                : 3.30 ms
+steady FPS          : 60.00  (frames=232)
+frame interval      : p50=16.67 ms  p90=16.97 ms  max=25.28 ms
+reset latency       : 0.39 ms
+reset first frame   : seq=0 epoch=1 pts_ms=0.0
+max PTS error       : 0.000000 ms
+RESULT: PASS
+
+$ curl http://127.0.0.1:6011/health
+{"status":"ok","app":"a2f-stream","version":"0.1.0","phase":2,"engine_type":"mock",
+ "engine_fps":60,"sample_rate":16000,"channels":1,"chunk_ms":20,
+ "data_dir":"...\\.local_data\\accept","data_dir_writable":true,"uptime_s":2.61,
+ "sessions_active":0,"max_sessions":32,...}
+
+$ curl http://127.0.0.1:6011/metrics
+{"counters":{"audio_bytes_in_total":192640,"audio_chunks_in_total":301,
+ "blendshape_frames_total":382,"end_commands_total":1,"reset_commands_total":1,
+ "sessions_started_total":1,"ws_audio_connections_total":1},
+ "gauges":{"sessions_active":0,"ws_audio_active":0},
+ "timings":{"reset_latency_ms":{"count":1,"avg_ms":0.01,...},
+            "ws_ttff_ms":{"count":1,"avg_ms":6.112,...}},
+ "runtime":{"pid":26260,"python":"3.12.10","threads":3,"platform":"win32",...},
+ "sessions":[]}
+```
+
+### 9.3 SPEC 阶段 2 验收对照
+
+| 验收标准 | 证据 | 结果 |
+|---|---|---|
+| 纯 CPU 下 `pytest tests/unit/` 100% 通过 | 89 passed（契约 29 + 阶段 2 新增 60） | ✅ |
+| `test_stream_client.py` 接收帧率 58–62 FPS | 稳态 60.00 FPS；帧间隔 p90 16.90 ms | ✅ |
+| 打印 TTFT | 3.3–6.4 ms（另计入 `/metrics` 的 `ws_ttff_ms`） | ✅ |
+| `reset` 后 100 ms 内清空旧帧并重置序列号 | 客户端测得 0.34–0.39 ms；首帧 `seq=0 epoch=1 pts_ms=0`；单测覆盖 250 ms 慢推理场景 | ✅ |
+| `/health` 与 `/metrics` 返回合法 JSON | 见 §9.1 与验收输出 | ✅ |
+| 不提前实现阶段 3 | 无 `src/rtc` 实现、无 `web/` 页面、`/ws/rtc` 未注册 | ✅ |
+
+### 9.4 阶段 2 的 `TODO(VERIFY_ON_CLOUD)` 索引
+
+仍为 **0**：`ENGINE_TYPE=real` 在本阶段直接返回 `engine_unavailable`，`src/engine/real.py` 与 GPU 相关核对项留待阶段 5（清单见 §4）。

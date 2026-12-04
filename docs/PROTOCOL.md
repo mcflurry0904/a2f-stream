@@ -69,6 +69,10 @@
 | `publish_channel` | string \| null | — | null | 缺省等于 `session_id`；`/tv` 用它订阅 |
 
 > `render_mode="headless"` 时 `model_id` 必填（服务端返回 `error(model_required)`）。
+>
+> **阶段 2 行为**：仅支持 `render_mode="none"`；`render_mode="headless"` 返回
+> `error(not_implemented)`，待阶段 4 无头管线交付后启用。`model_id` 可选，若提供则
+> 服务端在 `started` 中回填 `morph_targets_found/missing`。
 
 ```json
 {"type":"start","session_id":"demo-001","sample_rate":16000,"channels":1,
@@ -288,6 +292,7 @@ sequenceDiagram
 | `frame_too_large` | 二进制包超过 1MiB | 减小包长 |
 | `bad_message` | 控制帧 JSON/字段非法 | 修正 |
 | `already_started` | 同一 socket 重复 `start` | 复用会话或新建连接 |
+| `not_implemented` | 使用了当前阶段尚未交付的能力（如阶段 2 的 `render_mode=headless`） | 按阶段说明调整请求 |
 | `internal_error` | 未捕获异常 | 服务端日志定位 |
 | `bad_signaling` | 信令 JSON 非法 | 修正 |
 | `role_mismatch` / `channel_mismatch` | offer 与连接参数不一致 | 保持三者一致 |

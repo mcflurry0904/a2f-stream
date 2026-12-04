@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Protocol, runtime_checkable
 
+from src.core.clock import now_s
 from src.core.media import MediaResetReport
 from src.schemas.protocol import ChannelId, RenderMode, SessionId
 
@@ -46,9 +47,13 @@ class MediaResetter(Protocol):
 
 @dataclass
 class SessionStats:
-    """Mutable per-session counters (single event-loop task owns writes)."""
+    """Mutable per-session counters (single event-loop task owns writes).
 
-    started_at: float = field(default_factory=time.monotonic)
+    All timestamps come from :func:`src.core.clock.now_s` (``perf_counter``) so
+    sub-millisecond TTFF / reset latency survives on Windows.
+    """
+
+    started_at: float = field(default_factory=now_s)
     first_frame_at: float | None = None
     last_frame_at: float | None = None
     last_activity_at: float | None = None
@@ -67,7 +72,7 @@ class SessionStats:
         frames, and the idle reaper compares against this value rather than
         against the first frame timestamp.
         """
-        self.last_activity_at = time.monotonic() if now is None else now
+        self.last_activity_at = now_s() if now is None else now
 
     def record_audio(self, byte_count: int, chunk_count: int = 1) -> None:
         self.audio_bytes_in += byte_count
@@ -76,7 +81,7 @@ class SessionStats:
 
     def record_frame(self, seq: int, now: float | None = None) -> float:
         """Record an emitted frame and return the time-to-first-frame in ms."""
-        stamp = time.monotonic() if now is None else now
+        stamp = now_s() if now is None else now
         if self.first_frame_at is None:
             self.first_frame_at = stamp
         self.frames_out += 1
@@ -86,7 +91,7 @@ class SessionStats:
         return (self.first_frame_at - self.started_at) * 1000.0
 
     def snapshot(self) -> dict[str, Any]:
-        now = time.monotonic()
+        now = now_s()
         ttff_ms = (
             (self.first_frame_at - self.started_at) * 1000.0
             if self.first_frame_at is not None
@@ -174,7 +179,7 @@ class SessionContext:
         It MUST NOT wait for an in-flight inference: the epoch check discards
         that result instead.
         """
-        started = time.monotonic()
+        started = now_s()
         self.epoch += 1
         self.stats.resets += 1
         epoch = self.epoch
@@ -193,7 +198,7 @@ class SessionContext:
 
         return SessionResetResult(
             epoch=epoch,
-            elapsed_ms=(time.monotonic() - started) * 1000.0,
+            elapsed_ms=(now_s() - started) * 1000.0,
             media_cleared=media_cleared or report is not None,
             engine_reset=True,
             channel_reset=report is not None,

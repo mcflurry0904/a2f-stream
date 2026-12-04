@@ -71,18 +71,30 @@ CONTRACT_MODULES: tuple[str, ...] = (
     "src.schemas",
     "src.schemas.protocol",
     "src.core",
+    "src.core.audio",
+    "src.core.clock",
     "src.core.execution",
+    "src.core.executor",
     "src.core.media",
     "src.core.metrics",
+    "src.core.models",
     "src.core.queues",
     "src.core.session",
+    "src.core.session_manager",
     "src.engine",
     "src.engine.base",
+    "src.engine.factory",
+    "src.engine.mock",
+    "src.engine.streaming",
     "src.pipeline",
     "src.pipeline.base",
     "src.rtc",
     "src.rtc.base",
     "src.api",
+    "src.api.app",
+    "src.api.audio_ws",
+    "src.api.ops",
+    "src.main",
 )
 
 # module prefix -> prefixes that are forbidden at runtime for that layer
@@ -470,7 +482,7 @@ def check_contracts() -> list[str]:
 
 
 def check_text_encoding() -> tuple[int, list[str]]:
-    """Every phase 1 text deliverable must be UTF-8 without BOM and LF-only."""
+    """Every text deliverable must be UTF-8 without BOM and LF-only."""
     checked = 0
     errors: list[str] = []
     for dirpath, dirnames, filenames in os.walk(ROOT):
@@ -496,6 +508,29 @@ def check_text_encoding() -> tuple[int, list[str]]:
             if b"\r\n" in data:
                 errors.append(f"{relative}: contains CRLF line endings (expected LF)")
     return checked, errors
+
+
+def check_engine_isolation() -> list[str]:
+    """``ENGINE_TYPE=mock`` must never import GPU runtimes (SPEC phase 5 / AGENT.md)."""
+    import sys
+
+    from configs.settings import Settings
+    from src.core.executor import MediaExecutor
+    from src.engine.factory import create_engine
+    from src.engine.mock import MockA2FEngine
+
+    errors: list[str] = []
+    executor = MediaExecutor(1)
+    try:
+        engine = create_engine(Settings(_env_file=None, engine_type="mock"), executor)
+    finally:
+        executor.shutdown(wait=False)
+    if not isinstance(engine, MockA2FEngine):
+        errors.append(f"ENGINE_TYPE=mock produced {type(engine).__name__}")
+    for forbidden in ("tensorrt", "torch", "cuda", "pycuda", "tensorflow", "onnxruntime"):
+        if forbidden in sys.modules:
+            errors.append(f"mock engine path imported GPU module {forbidden!r}")
+    return errors
 
 
 def normalize_text_files() -> list[str]:
@@ -546,6 +581,7 @@ def main(argv: list[str] | None = None) -> int:
     annotated, annotation_errors = check_annotations(type_only)
     contract_errors = check_contracts()
     encoded, encoding_errors = check_text_encoding()
+    engine_errors = check_engine_isolation()
 
     checks: list[tuple[str, list[str]]] = [
         (f"imports ({imported} modules)", import_errors),
@@ -555,6 +591,7 @@ def main(argv: list[str] | None = None) -> int:
         (f"type annotations ({annotated} callables)", annotation_errors),
         ("data contracts (52 ARKit names, epoch, ws/rtc models)", contract_errors),
         (f"text encoding ({encoded} files: UTF-8, no BOM, LF)", encoding_errors),
+        ("mock engine isolation (no CUDA/TensorRT imports)", engine_errors),
     ]
     failed = False
     for label, errors in checks:

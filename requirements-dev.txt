@@ -2,3 +2,6 @@
 
 pytest>=8.3
 mypy>=1.13
+
+# needed by fastapi.testclient (in-process unit tests for /ws/audio and /health)
+httpx>=0.27
