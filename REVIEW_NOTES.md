@@ -351,3 +351,48 @@ $ curl http://127.0.0.1:6011/metrics
 ### 10.5 手动验收步骤
 
 见 [README.md 管线 1 手动验收](README.md)：启动服务 → `/workbench/` 确认 52/52 → 内置语音 → 开始 → `/tv/?channel=demo` → reset → 停止。
+
+
+## 11. 阶段 3 评审修正记录（review #4）
+
+> 范围：仅 `src/rtc/{tracks,channel,relay,hub}.py`、`src/api/app.py` 与两个单测文件。
+> 仍未实现（阶段边界）：`src/pipeline/`、`RealA2FEngine`、AutoDL 脚本。
+
+### 11.1 RTP PTS 单调性与 epoch 切换（`src/rtc/tracks.py`）
+
+| 问题 | 修正 |
+|---|---|
+| reset 后新 epoch 首包 `pts_ms=0`，若直接映射为 RTP 时间戳会导致浏览器解码器时间回退、卡死或疯狂丢帧 | `ChannelVideoTrack` 新增 `_rtp_cursor` / `_rtp_step`；RTP 时间戳由内部游标推进（首帧 0，之后 `cursor + step`），**跨 epoch 只增不减**。`step` 由同 epoch 内相邻 `pts_ms` 差值测得，缺省 90000/30 |
+| 旧 epoch 的排程锚点会让新时间轴首包被判定为“已过期”从而连续丢帧 | 新增 `_anchor_packet()`：检测到 `packet.epoch > self.epoch` 时把 pacing 锚点重锚到 `now`（`_started_at = now`、`_first_pts_ms = packet.pts_ms`），新 epoch 首包立即出帧；`_rtp_cursor` 不受影响 |
+| 打断前残留的半包音频泄漏进新 epoch | `ChannelAudioTrack._accept_packet()` 在 epoch 前进时先清空 `self._buffer` 再写入新包；`_pts` 采样计数同样只增不减 |
+| 指标不可观测 | 两条 track 的 `stats()` 增补 `epoch`、`epoch_switches`、`rtp_pts` |
+
+单测（`tests/unit/test_rtc_tracks.py`）：`test_video_track_keeps_rtp_pts_monotonic_across_reset`、`test_video_track_reanchors_pacing_after_reset`（旧时间轴 5000 ms 包后 reset，要求 < 500 ms 出帧）、`test_audio_track_drops_stale_buffer_on_epoch_change`（1500 样本旧 epoch → reset → 7000 新包，断言第二帧全为 7000）、`test_audio_track_rtp_pts_never_rewinds_across_reset`。
+
+> 顺带修掉一个真正的根因：`InMemoryMediaChannel.publish_video/publish_audio` 此前只让 `_Queued.epoch` 采用频道权威值，消费者拿到的 `packet.epoch` 仍是生产者写入的旧值，导致 track 永远看不到 epoch 前进。现在发布时用 `dataclasses.replace(packet, epoch=self.epoch)` 同步重写包体，并由 `test_channel_stamps_packets_with_its_own_epoch` 覆盖。
+
+### 11.2 视频缩放/转码移出事件循环（`src/rtc/relay.py`、`hub.py`、`api/app.py`）
+
+`RtcHub(settings, metrics, channels, executor)` 与 `IncomingMediaRelay(channel, settings, metrics, executor)` 注入 `MediaExecutor`；`_pump_video` 改为 `await self.executor.run(self._decode, frame)`，`_decode()` 内部完成降采样 + `to_ndarray("rgb24")` + `ascontiguousarray/tobytes()`，事件循环不再承担像素级 CPU 工作（AGENT.md 异步非阻塞红线）。
+
+### 11.3 `BoundedBroadcaster` 并发安全（`src/rtc/channel.py`）
+
+1. `_Subscription` 与 broadcaster 共用同一把 `threading.Lock`：`pop()`、`pending`、`dropped`、`close()` 与 `publish_epoch()` / `clear()` / `clear_stale()` / `stats()` 全部在锁内访问 `_queue`，消除“发布入队与消费出队”的竞态。
+2. `_ensure_event()` 记录绑定的事件循环；`wake()` 若不在该循环上（例如从中继线程或测试线程发布）则走 `loop.call_soon_threadsafe(event.set)`，并对已关闭的 loop 做 `RuntimeError` 兜底。单循环约定因此变为可跨线程调用。
+3. `publish_epoch()` 在锁外唤醒订阅者，避免持锁调用用户回调。
+4. 单测（`tests/unit/test_rtc_channel.py`）：`test_subscription_recv_wakes_from_other_thread`、`test_pop_and_publish_share_the_lock`（2000 条多线程发布/消费，断言无丢失、无重复）、`test_broadcaster_close_during_active_wait`、`test_subscription_recv_returns_none_when_unsubscribed_directly`、`test_channel_stamps_packets_with_its_own_epoch`。
+
+### 11.4 发布者替换与订阅退订清理（`src/rtc/hub.py`）
+
+- `kick_publisher()` 改为 `async`：先给旧 publisher 下发 `ErrorCode.REPLACED`，再用 `asyncio.gather(return_exceptions=True)` **等待**所有旧 peer（含其 `relay.close()`）关闭完毕；`SignalingPeer._prepare_publisher()` 也改为 `async`，在创建新 relay 之前 `await`，因此新旧推流帧不会短暂交错。
+- 订阅者断开时在 `channel.unsubscribe()` 之后调用 `notify_channel_state(channel)`，线上订阅数立即广播给剩余观众。
+
+### 11.5 本轮自测结果（2026-12-04，Windows 11 / Python 3.12.10 / 纯 CPU）
+
+| 命令 | 结果 |
+|---|---|
+| `python scripts/check_phase1.py` | 8 项 PASS（36 模块；111 导入边 / 109 运行时边无环；0 分层违规；74 个文本文件 UTF-8/LF；mock 引擎无 GPU 导入） |
+| `pytest tests/unit/` | **131 passed**（阶段 3 的 123 + 本轮新增 8） |
+| `mypy`（strict + pydantic 插件） | `Success: no issues found in 36 source files` |
+| `python tests/test_rtc_loopback.py` | 8/8 PASS：视频 **29.1 fps @ 640×480**（116 帧，多次运行 29.11~29.16 fps），音频 196 帧（峰值 6686~6781），首帧 ≈ -17 ms，频道 `video.published≈121 / audio.published≈461`，连接断开后 `peers=0` |
+| `python tests/test_stream_client.py` | 10/10 PASS（阶段 2 回归未受影响） |

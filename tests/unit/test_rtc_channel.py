@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import numpy as np
 import pytest
@@ -74,7 +75,64 @@ def test_subscription_recv_awaits_publish() -> None:
     assert asyncio.run(scenario()) == 42
 
 
-def test_subscription_recv_returns_none_after_close() -> None:
+def test_subscription_recv_wakes_from_other_thread() -> None:
+    """``publish`` may run in a worker thread; consumers must still wake."""
+    broadcaster: BoundedBroadcaster[int] = BoundedBroadcaster(2, name="threaded")
+    subscription = broadcaster.subscribe("s")
+
+    async def scenario() -> int | None:
+        task = asyncio.create_task(subscription.recv())
+        await asyncio.sleep(0.05)
+
+        def publish_from_thread() -> None:
+            broadcaster.publish(7)
+
+        thread = threading.Thread(target=publish_from_thread, daemon=True)
+        thread.start()
+        try:
+            return await asyncio.wait_for(task, timeout=2.0)
+        finally:
+            thread.join(timeout=1.0)
+
+    assert asyncio.run(scenario()) == 7
+
+
+def test_pop_and_publish_share_the_lock() -> None:
+    """Interleaved publish/pop from many threads must not lose or duplicate items."""
+    broadcaster: BoundedBroadcaster[int] = BoundedBroadcaster(100_000, name="race")
+    subscription = broadcaster.subscribe("s")
+    received: list[int] = []
+    stop = threading.Event()
+
+    def producer() -> None:
+        for value in range(2000):
+            broadcaster.publish(value)
+
+    def consumer() -> None:
+        while not stop.is_set():
+            item = subscription.recv_nowait()
+            if item is not None:
+                received.append(item)
+
+    producer_thread = threading.Thread(target=producer)
+    consumer_thread = threading.Thread(target=consumer)
+    consumer_thread.start()
+    producer_thread.start()
+    producer_thread.join(timeout=5.0)
+    stop.set()
+    consumer_thread.join(timeout=5.0)
+
+    while True:
+        item = subscription.recv_nowait()
+        if item is None:
+            break
+        received.append(item)
+
+    assert len(received) == 2000
+    assert received == sorted(received)
+
+
+def test_broadcaster_close_during_active_wait() -> None:
     broadcaster: BoundedBroadcaster[int] = BoundedBroadcaster(2, name="close")
     subscription = broadcaster.subscribe("s")
 
@@ -82,6 +140,19 @@ def test_subscription_recv_returns_none_after_close() -> None:
         task = asyncio.create_task(subscription.recv())
         await asyncio.sleep(0.01)
         broadcaster.close()
+        return await asyncio.wait_for(task, timeout=1.0)
+
+    assert asyncio.run(scenario()) is None
+
+
+def test_subscription_recv_returns_none_when_unsubscribed_directly() -> None:
+    broadcaster: BoundedBroadcaster[int] = BoundedBroadcaster(2, name="unsub")
+    subscription = broadcaster.subscribe("s")
+
+    async def scenario() -> int | None:
+        task = asyncio.create_task(subscription.recv())
+        await asyncio.sleep(0.01)
+        broadcaster.unsubscribe("s")
         return await asyncio.wait_for(task, timeout=1.0)
 
     assert asyncio.run(scenario()) is None
@@ -129,6 +200,24 @@ def test_channel_reset_media_is_monotonic() -> None:
     assert channel.epoch == 5
     channel.reset_media(2)  # stale request must not roll the epoch back
     assert channel.epoch == 5
+
+
+def test_channel_stamps_packets_with_its_own_epoch() -> None:
+    """Consumers must observe ``packet.epoch``, not the producer's stale value."""
+    channel = InMemoryMediaChannel("c-epoch", video_queue_size=4, audio_queue_size=4)
+    subscription = channel.subscribe()
+    assert subscription.video is not None and subscription.audio is not None
+
+    channel.publish_video(_video(0.0, epoch=0))
+    assert subscription.video.recv_nowait().epoch == 0
+
+    channel.reset_media(4)
+    channel.publish_video(_video(0.0, epoch=0))  # producer's stale epoch
+    channel.publish_audio(_audio(0.0, epoch=0))
+    frame = subscription.video.recv_nowait()
+    audio = subscription.audio.recv_nowait()
+    assert frame is not None and frame.epoch == 4
+    assert audio is not None and audio.epoch == 4
 
 
 def test_channel_publisher_and_subscriber_lifecycle() -> None:

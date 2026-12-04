@@ -94,7 +94,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.executor = MediaExecutor(prefix="a2f-worker")
     app.state.sessions = SessionManager(settings.max_sessions, metrics)
     app.state.channels = channels
-    app.state.rtc = RtcHub(settings, metrics, channels)
+    app.state.rtc = RtcHub(settings, metrics, channels, app.state.executor)
     app.state.started_at = now_s()
     for gauge in (
         "ws_audio_active",

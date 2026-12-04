@@ -28,6 +28,7 @@ from aioice import Candidate as IceCandidate
 
 from configs.settings import Settings
 from src.core.clock import now_s
+from src.core.executor import MediaExecutor
 from src.core.metrics import MetricsRegistry
 from src.rtc.base import SignalingSender
 from src.rtc.channel import InMemoryChannelRegistry, InMemoryMediaChannel
@@ -157,7 +158,7 @@ class SignalingPeer:
             self._pc = pc
             self._wire_peer(pc)
             if self.role == "publisher":
-                self._prepare_publisher()
+                await self._prepare_publisher()
             else:
                 self.hub.channels.get_or_create(self.channel_id, "pending")
             try:
@@ -248,11 +249,15 @@ class SignalingPeer:
         if pc.connectionState == "disconnected":
             await self.close(reason="connection_timeout")
 
-    def _prepare_publisher(self) -> None:
-        self.hub.kick_publisher(self.channel_id, exclude_peer=self.peer_id)
+    async def _prepare_publisher(self) -> None:
+        # A channel has a single publisher: stop the previous one *before* the
+        # new relay starts so old and new frames never interleave.
+        await self.hub.kick_publisher(self.channel_id, exclude_peer=self.peer_id)
         channel = self.hub.channels.get_or_create(self.channel_id, "workbench")
         channel.set_publisher(self.peer_id, "workbench")
-        self.relay = IncomingMediaRelay(channel, self.hub.settings, self.hub.metrics)
+        self.relay = IncomingMediaRelay(
+            channel, self.hub.settings, self.hub.metrics, self.hub.executor
+        )
         self.hub.metrics.inc("rtc_publishers_total")
         self.hub.notify_channel_state(channel)
 
@@ -293,6 +298,8 @@ class SignalingPeer:
         if self.subscription is not None and channel is not None:
             channel.unsubscribe(self.subscription)
             self.subscription = None
+            # Subscriber count changed: tell the remaining viewers.
+            self.hub.notify_channel_state(channel)
         if self.relay is not None:
             await self.relay.close()
             self.relay = None
@@ -335,10 +342,12 @@ class RtcHub:
         settings: Settings,
         metrics: MetricsRegistry,
         channels: InMemoryChannelRegistry,
+        executor: MediaExecutor,
     ) -> None:
         self.settings = settings
         self.metrics = metrics
         self.channels = channels
+        self.executor = executor
         self._peers: dict[str, SignalingPeer] = {}
         self.rtc_configuration = RTCConfiguration(
             iceServers=[RTCIceServer(urls=url) for url in settings.ice_server_list]
@@ -378,21 +387,26 @@ class RtcHub:
         self.metrics.set_gauge("rtc_publishers_active", float(self.publisher_count))
         self.metrics.set_gauge("rtc_subscribers_active", float(self.subscriber_count))
 
-    def kick_publisher(self, channel_id: str, exclude_peer: str) -> None:
-        """A channel has at most one publisher; replace the previous one."""
-        for peer in list(self._peers.values()):
-            if (
-                peer.role == "publisher"
-                and peer.channel_id == channel_id
-                and peer.peer_id != exclude_peer
-            ):
-                peer._emit(
-                    ServerError(
-                        code=ErrorCode.REPLACED,
-                        message="replaced by a new publisher on this channel",
-                    ).model_dump()
-                )
-                asyncio.create_task(peer.close(reason="replaced_by_new_publisher"))
+    async def kick_publisher(self, channel_id: str, exclude_peer: str) -> None:
+        """Stop the previous publisher of ``channel_id`` before a new one starts."""
+        stale = [
+            peer
+            for peer in list(self._peers.values())
+            if peer.role == "publisher"
+            and peer.channel_id == channel_id
+            and peer.peer_id != exclude_peer
+        ]
+        for peer in stale:
+            peer._emit(
+                ServerError(
+                    code=ErrorCode.REPLACED,
+                    message="replaced by a new publisher on this channel",
+                ).model_dump()
+            )
+        await asyncio.gather(
+            *(peer.close(reason="replaced_by_new_publisher") for peer in stale),
+            return_exceptions=True,
+        )
 
     def notify_channel_state(self, channel: InMemoryMediaChannel) -> None:
         payload = ChannelState(

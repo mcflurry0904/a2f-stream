@@ -134,3 +134,125 @@ def test_audio_track_rejects_mismatched_sample_rate() -> None:
         pytest.fail("track kept running with a mismatched sample rate")
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# barge-in (epoch switch) behaviour
+# ---------------------------------------------------------------------------
+def _tone_pcm15k(value: int, samples: int) -> bytes:
+    return np.full(samples, value, dtype="<i2").tobytes()
+
+
+def test_video_track_keeps_rtp_pts_monotonic_across_reset() -> None:
+    """A post-reset packet with pts_ms=0 must not rewind RTP timestamps."""
+    channel = InMemoryMediaChannel("v-reset")
+    subscription = channel.subscribe()
+    assert subscription.video is not None
+    track = ChannelVideoTrack(subscription.video)
+
+    channel.publish_video(VideoPacket(width=4, height=4, rgb=_rgb_frame(4, 4), pts_ms=0.0))
+    channel.publish_video(VideoPacket(width=4, height=4, rgb=_rgb_frame(4, 4), pts_ms=33.3))
+
+    async def scenario() -> list[int]:
+        pts: list[int] = []
+        pts.append((await asyncio.wait_for(track.recv(), timeout=2.0)).pts)
+        pts.append((await asyncio.wait_for(track.recv(), timeout=2.0)).pts)
+
+        # Barge-in: session bumps epoch and its media timeline restarts at 0.
+        channel.reset_media(1)
+        channel.publish_video(VideoPacket(width=4, height=4, rgb=_rgb_frame(4, 4), pts_ms=0.0))
+        pts.append((await asyncio.wait_for(track.recv(), timeout=2.0)).pts)
+        channel.publish_video(VideoPacket(width=4, height=4, rgb=_rgb_frame(4, 4), pts_ms=33.3))
+        pts.append((await asyncio.wait_for(track.recv(), timeout=2.0)).pts)
+        return pts
+
+    pts = asyncio.run(scenario())
+    assert pts == sorted(pts), f"RTP pts went backwards across reset: {pts}"
+    assert len(set(pts)) == len(pts), f"RTP pts must be strictly increasing: {pts}"
+    stats = track.stats()
+    assert stats["epoch"] == 1
+    assert stats["epoch_switches"] == 1
+    assert stats["frames_sent"] == 4
+
+
+def test_video_track_reanchors_pacing_after_reset() -> None:
+    """The new epoch is paced from its own wall-clock anchor, not the old one."""
+    channel = InMemoryMediaChannel("v-pace")
+    subscription = channel.subscribe()
+    assert subscription.video is not None
+    track = ChannelVideoTrack(subscription.video)
+
+    async def scenario() -> float:
+        channel.publish_video(VideoPacket(width=4, height=4, rgb=_rgb_frame(4, 4), pts_ms=0.0))
+        await asyncio.wait_for(track.recv(), timeout=2.0)
+        # Consume a packet that is 5 s ahead on the *old* timeline: without
+        # re-anchoring we would sleep for seconds.
+        channel.publish_video(VideoPacket(width=4, height=4, rgb=_rgb_frame(4, 4), pts_ms=5000.0))
+        channel.reset_media(1)
+        channel.publish_video(VideoPacket(width=4, height=4, rgb=_rgb_frame(4, 4), pts_ms=0.0))
+        started = time.perf_counter()
+        frame = await asyncio.wait_for(track.recv(), timeout=2.0)
+        assert frame is not None
+        return (time.perf_counter() - started) * 1000.0
+
+    elapsed_ms = asyncio.run(scenario())
+    assert elapsed_ms < 500.0, f"pacing was not re-anchored ({elapsed_ms:.0f} ms)"
+
+
+def test_audio_track_drops_stale_buffer_on_epoch_change() -> None:
+    """Pre-reset audio must not leak into the new epoch's first frame."""
+    channel = InMemoryMediaChannel("a-reset")
+    subscription = channel.subscribe()
+    assert subscription.audio is not None
+    track = ChannelAudioTrack(subscription.audio, sample_rate=48000)
+
+    # 1500 samples of the old epoch; a 960-sample frame leaves 540 buffered.
+    channel.publish_audio(
+        AudioPacket(pcm=_tone_pcm15k(1000, 1500), sample_rate=48000, pts_ms=0.0)
+    )
+
+    async def scenario() -> tuple[np.ndarray, np.ndarray]:
+        first = np.asarray(
+            (await asyncio.wait_for(track.recv(), timeout=2.0)).to_ndarray()
+        ).reshape(-1)
+        # Barge-in mid-buffer, then a clearly distinguishable new epoch.
+        channel.reset_media(1)
+        channel.publish_audio(
+            AudioPacket(pcm=_tone_pcm15k(7000, 1920), sample_rate=48000, pts_ms=0.0)
+        )
+        second = np.asarray(
+            (await asyncio.wait_for(track.recv(), timeout=2.0)).to_ndarray()
+        ).reshape(-1)
+        return first, second
+
+    first, second = asyncio.run(scenario())
+    assert set(np.unique(first).tolist()) == {1000}
+    assert set(np.unique(second).tolist()) == {7000}, (
+        "stale pre-reset samples leaked into the new epoch"
+    )
+    stats = track.stats()
+    assert stats["epoch"] == 1
+    assert stats["epoch_switches"] == 1
+    assert stats["buffered_samples"] == 960  # 1920 new - 960 emitted
+
+
+def test_audio_track_rtp_pts_never_rewinds_across_reset() -> None:
+    channel = InMemoryMediaChannel("a-pts")
+    subscription = channel.subscribe()
+    assert subscription.audio is not None
+    track = ChannelAudioTrack(subscription.audio, sample_rate=48000)
+    channel.publish_audio(
+        AudioPacket(pcm=_tone_pcm15k(500, 960), sample_rate=48000, pts_ms=0.0)
+    )
+
+    async def scenario() -> list[int]:
+        pts = [(await asyncio.wait_for(track.recv(), timeout=2.0)).pts]
+        channel.reset_media(3)
+        channel.publish_audio(
+            AudioPacket(pcm=_tone_pcm15k(600, 960), sample_rate=48000, pts_ms=0.0)
+        )
+        pts.append((await asyncio.wait_for(track.recv(), timeout=2.0)).pts)
+        return pts
+
+    pts = asyncio.run(scenario())
+    assert pts[1] > pts[0], f"audio RTP pts rewound across reset: {pts}"

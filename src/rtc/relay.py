@@ -19,6 +19,7 @@ from aiortc.mediastreams import MediaStreamError
 
 from configs.settings import Settings
 from src.core.clock import now_s
+from src.core.executor import MediaExecutor
 from src.core.media import AudioPacket, VideoPacket
 from src.core.metrics import MetricsRegistry
 from src.rtc.channel import InMemoryMediaChannel
@@ -34,10 +35,12 @@ class IncomingMediaRelay:
         channel: InMemoryMediaChannel,
         settings: Settings,
         metrics: MetricsRegistry,
+        executor: MediaExecutor,
     ) -> None:
         self.channel = channel
         self.settings = settings
         self.metrics = metrics
+        self.executor = executor
         self.audio_rate = settings.rtc_relay_audio_rate
         self.max_width = settings.relay_max_width
         self.max_height = settings.relay_max_height
@@ -62,6 +65,13 @@ class IncomingMediaRelay:
             self.metrics.inc("relay_unsupported_tracks_total")
 
     # -- video --------------------------------------------------------------
+    def _decode(self, frame: av.VideoFrame) -> tuple[int, int, bytes]:
+        """Downscale + convert to packed RGB24 (runs in the executor)."""
+        scaled = self._fit(frame)
+        array = scaled.to_ndarray(format="rgb24")
+        array = np.ascontiguousarray(array)
+        return int(array.shape[1]), int(array.shape[0]), array.tobytes()
+
     def _fit(self, frame: av.VideoFrame) -> av.VideoFrame:
         """Downscale to the configured relay budget while keeping aspect ratio."""
         scale = min(self.max_width / frame.width, self.max_height / frame.height, 1.0)
@@ -91,15 +101,16 @@ class IncomingMediaRelay:
                     continue
                 self._video_budget -= 1.0
                 try:
-                    rgb = self._fit(frame).to_ndarray(format="rgb24")
+                    # Scaling/format conversion is CPU work: keep it off the loop.
+                    width, height, rgb = await self.executor.run(self._decode, frame)
                 except Exception as exc:  # pragma: no cover - exotic pixel formats
                     self.errors += 1
                     logger.warning("video conversion failed: %s", exc)
                     continue
                 packet = VideoPacket(
-                    width=rgb.shape[1],
-                    height=rgb.shape[0],
-                    rgb=np.ascontiguousarray(rgb).tobytes(),
+                    width=width,
+                    height=height,
+                    rgb=rgb,
                     pts_ms=self.channel.elapsed_ms(),
                     epoch=self.channel.epoch,
                 )

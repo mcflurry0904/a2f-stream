@@ -368,8 +368,8 @@ flowchart LR
 
 ### 8.4 订阅端时间戳映射
 
-- 视频：`av.VideoFrame.pts = round(pts_ms × 90)`，`time_base = 1/90000`。
-- 音频：`AudioFrame.pts` 按 48 kHz 样本计数递增，`time_base = 1/48000`。
+- 视频：`time_base = 1/90000`，RTP 时间戳由 `ChannelVideoTrack` 内部的单调游标推进（首帧 0，之后 `cursor + step`；`step` 由同 epoch 内相邻 `pts_ms` 差值测得，缺省 90000/30）。**跨 `reset`/epoch 切换只增不减**：新 epoch 的 `pts_ms=0` 包只会重新锚定墙钟 pacing，不会把 RTP 时间戳打回 0，否则浏览器解码器会判为时间回退而卡死或疯狂丢帧。
+- 音频：`AudioFrame.pts` 按 48 kHz 样本计数递增，`time_base = 1/48000`，同样只增不减；epoch 前进时先丢弃解码缓冲里的旧尾巴再写入新包。
 - 音画对齐由同一 `pts_ms` 轴保证；端到端偏差 = 采集/渲染延迟差 + 编码器延迟，阶段 4 会在 `/tv` 角标与端到端测试中量化（目标 < 120ms）。
 
 ### 8.5 为什么不用“收到包就打时间戳”
@@ -409,16 +409,19 @@ flowchart TB
     subgraph POOL["ThreadPoolExecutor（有界，默认 2~8 线程）"]
         INFER["引擎推理"]
         RESAMPLE["大包重采样"]
+        RELAY["中继降采样/像素格式转换"]
         RENDER["无头浏览器渲染<br/>Playwright + Chromium"]
     end
     WSIN -->|"feed_audio"| INFER
     INFER -->|"EngineFrame"| SEND
     SEND --> FAN
     RENDER --> FAN
+    RELAY --> FAN
     FAN --> PACE
 ```
 
-- 协程中**禁止**同步 CPU 密集计算；推理、重采样、渲染统一通过 `TaskExecutor`（`src/core/execution.py`）提交。
+- 协程中**禁止**同步 CPU 密集计算；推理、重采样、渲染、中继降采样/像素格式转换统一通过 `TaskExecutor`（`src/core/execution.py`）提交。`IncomingMediaRelay._pump_video` 的 `fit + to_ndarray("rgb24")` 已通过 `MediaExecutor` 下沉到线程池。
+- 媒体总线并发契约：`BoundedBroadcaster` 的队列变更全部在 `threading.Lock` 内完成，发布可来自任意线程；订阅者等待的事件对象绑定到消费侧事件循环，跨线程唤醒走 `loop.call_soon_threadsafe(event.set)`。
 - 每会话独立 `SessionContext`，不存在共享的可变全局状态；应用级注册表（SessionManager / ChannelRegistry / Metrics）由 app 实例持有，便于测试隔离。
 - 客户端断开/超时：`/ws/audio` 在 `finally` 中取消发送任务、注销会话、关闭无头管线与引擎；`/ws/rtc` 在 `finally` 中关闭 `RTCPeerConnection`、退订频道、停止中继任务。
 - 后台清扫任务（阶段 3）定期回收无发布者且无订阅者的频道与空闲会话。
@@ -458,7 +461,7 @@ sequenceDiagram
 | `/ws/audio` 发送任务 | 无独立队列，仅在途 1 帧 | 比较 `frame.epoch != session.epoch` → 丢弃 | O(1) |
 | `HeadlessPipeline` | 48k 音频环、最新「weights + epoch」快照 | `reset(epoch)`：`ring.clear()` + `weights = rest` | O(1) |
 | `MediaChannel` | 每个订阅者的视频/音频队列 | `reset_media(epoch)` → `Broadcaster.clear()` 遍历订阅者 | O(订阅者数)，队列有上限 |
-| 订阅端 Track | 旧 PTS 节奏 | 以 reset 后首个包重新锚定 | O(1) |
+| 订阅端 Track | 旧 PTS 节奏、旧 epoch 解码尾巴 | 检测到 `packet.epoch` 前进：视频重锚墙钟 pacing 但保持 RTP 游标单调；音频先清空 `_buffer` 再收新包 | O(1) |
 | 客户端 | 插值状态/序列号 | 收到 `reset_ack` 后重置；丢弃 epoch 更小的帧 | O(1) |
 
 ### 11.3 不变量（实现阶段必须遵守）
@@ -479,6 +482,7 @@ sequenceDiagram
    - p95 延迟 ≤ 100ms。
 2. 单元测试使用“慢推理”假引擎（如 200ms）验证：`reset()` 仍在 100ms 内返回，且在途结果被 epoch 检查丢弃。
 3. 阶段 4 端到端测试额外校验：reset 后 `/tv` 收到的音视频 PTS 不回退、旧音频被清空。
+   - 阶段 3 已用单测覆盖该契约：`tests/unit/test_rtc_tracks.py` 的 `test_video_track_keeps_rtp_pts_monotonic_across_reset`、`test_video_track_reanchors_pacing_after_reset`、`test_audio_track_drops_stale_buffer_on_epoch_change`、`test_audio_track_rtp_pts_never_rewinds_across_reset`。
 
 ---
 

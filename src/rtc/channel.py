@@ -13,6 +13,7 @@ a slow subscriber can never grow memory without limit (AGENT.md red line).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import threading
 import uuid
 from collections import deque
@@ -40,14 +41,27 @@ class _Queued(Generic[T]):
 
 
 class _Subscription(Generic[T]):
-    """One consumer attached to a :class:`BoundedBroadcaster`."""
+    """One consumer attached to a :class:`BoundedBroadcaster`.
 
-    def __init__(self, broadcaster: "BoundedBroadcaster[T]", subscription_id: str) -> None:
+    The broadcaster is single-loop by contract: ``publish`` may be called from a
+    worker thread, but consumers await in the app event loop. ``wake()`` therefore
+    dispatches through ``loop.call_soon_threadsafe`` whenever it is not already
+    running on the bound loop.
+    """
+
+    def __init__(
+        self,
+        broadcaster: "BoundedBroadcaster[T]",
+        subscription_id: str,
+        lock: threading.Lock,
+    ) -> None:
         self._broadcaster = broadcaster
         self._subscription_id = subscription_id
-        self.queue: deque[_Queued[T]] = deque()
-        self.closed = False
+        self._lock = lock
+        self._queue: deque[_Queued[T]] = deque()
+        self._closed = False
         self._event: asyncio.Event | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._consumed_dropped = 0
 
     @property
@@ -56,26 +70,48 @@ class _Subscription(Generic[T]):
 
     @property
     def pending(self) -> int:
-        return len(self.queue)
+        with self._lock:
+            return len(self._queue)
 
     @property
     def dropped(self) -> int:
-        return self._consumed_dropped
+        with self._lock:
+            return self._consumed_dropped
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     def _ensure_event(self) -> asyncio.Event:
         if self._event is None:
+            self._loop = asyncio.get_running_loop()
             self._event = asyncio.Event()
         return self._event
 
     def wake(self) -> None:
-        if self._event is not None:
-            self._event.set()
+        """Wake a waiting consumer, crossing threads if necessary."""
+        event = self._event
+        loop = self._loop
+        if event is None or loop is None:
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            event.set()
+            return
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:  # pragma: no cover - loop already closed
+            pass
 
     def pop(self) -> tuple[int, T] | None:
-        if self.closed or not self.queue:
-            return None
-        item = self.queue.popleft()
-        return item.epoch, item.packet
+        with self._lock:
+            if self._closed or not self._queue:
+                return None
+            item = self._queue.popleft()
+            return item.epoch, item.packet
 
     def recv_nowait(self) -> T | None:
         popped = self.pop()
@@ -91,16 +127,17 @@ class _Subscription(Generic[T]):
             popped = self.pop()
             if popped is not None:
                 return popped[1]
-            if self.closed or self._broadcaster.closed:
+            if self._closed or self._broadcaster.closed:
                 return None
             event.clear()
-            if self.queue:  # published between pop() and clear()
+            if self.pending:  # published between pop() and clear()
                 continue
             await event.wait()
 
     def close(self) -> None:
-        self.closed = True
-        self.queue.clear()
+        with self._lock:
+            self._closed = True
+            self._queue.clear()
         self.wake()
 
 
@@ -149,7 +186,7 @@ class BoundedBroadcaster(MediaBroadcaster[T]):
                 raise RuntimeError(f"{self._name} is closed")
             if subscription_id in self._subs:
                 raise ValueError(f"duplicate subscription {subscription_id}")
-            subscription: _Subscription[T] = _Subscription(self, subscription_id)
+            subscription: _Subscription[T] = _Subscription(self, subscription_id, self._lock)
             self._subs[subscription_id] = subscription
         return subscription
 
@@ -164,7 +201,11 @@ class BoundedBroadcaster(MediaBroadcaster[T]):
         return self.publish_epoch(packet, getattr(packet, "epoch", 0))
 
     def publish_epoch(self, packet: T, epoch: int) -> int:
-        """Publish with an explicit epoch (channels own the authoritative value)."""
+        """Publish with an explicit epoch (channels own the authoritative value).
+
+        Safe to call from a worker thread: the queue mutation happens under the
+        broadcaster lock and consumers are woken via their bound loop.
+        """
         with self._lock:
             if self._closed:
                 return 0
@@ -172,7 +213,7 @@ class BoundedBroadcaster(MediaBroadcaster[T]):
             dropped = 0
             subscriptions = list(self._subs.values())
             for subscription in subscriptions:
-                queue = subscription.queue
+                queue = subscription._queue
                 if len(queue) >= self._maxsize:
                     queue.popleft()
                     self._dropped += 1
@@ -185,9 +226,9 @@ class BoundedBroadcaster(MediaBroadcaster[T]):
 
     def clear(self) -> int:
         with self._lock:
-            cleared = sum(len(sub.queue) for sub in self._subs.values())
+            cleared = sum(len(sub._queue) for sub in self._subs.values())
             for subscription in self._subs.values():
-                subscription.queue.clear()
+                subscription._queue.clear()
             return cleared
 
     def clear_stale(self, epoch: int) -> tuple[int, int]:
@@ -196,7 +237,7 @@ class BoundedBroadcaster(MediaBroadcaster[T]):
             packets = 0
             subscribers = 0
             for subscription in self._subs.values():
-                queue = subscription.queue
+                queue = subscription._queue
                 if not queue:
                     continue
                 kept = deque(item for item in queue if item.epoch >= epoch)
@@ -222,7 +263,7 @@ class BoundedBroadcaster(MediaBroadcaster[T]):
             return {
                 "subscribers": len(self._subs),
                 "maxsize": self._maxsize,
-                "pending": sum(len(sub.queue) for sub in self._subs.values()),
+                "pending": sum(len(sub._queue) for sub in self._subs.values()),
                 "published": self._published,
                 "dropped": self._dropped,
             }
@@ -339,13 +380,24 @@ class InMemoryMediaChannel(MediaChannel):
         self.touch()
 
     def publish_video(self, packet: VideoPacket) -> int:
-        """Publish a frame stamped with the channel's authoritative epoch."""
+        """Publish a frame stamped with the channel's authoritative epoch.
+
+        The channel owns ``epoch``: a packet produced before a barge-in is
+        re-stamped here (or dropped by ``reset_media``) so every consumer sees a
+        truthful ``packet.epoch``.
+        """
         self.touch()
-        return self._video.publish_epoch(packet, self.epoch)
+        epoch = self.epoch
+        if packet.epoch != epoch:
+            packet = dataclasses.replace(packet, epoch=epoch)
+        return self._video.publish_epoch(packet, epoch)
 
     def publish_audio(self, packet: AudioPacket) -> int:
         self.touch()
-        return self._audio.publish_epoch(packet, self.epoch)
+        epoch = self.epoch
+        if packet.epoch != epoch:
+            packet = dataclasses.replace(packet, epoch=epoch)
+        return self._audio.publish_epoch(packet, epoch)
 
     def reset_media(self, epoch: int) -> MediaResetReport:
         """Barge-in: adopt ``epoch`` and drop everything queued before it."""
