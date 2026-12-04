@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -98,6 +99,28 @@ def test_reset_resets_sequence_and_epoch(client: TestClient) -> None:
 
         ws.send_json({"type": "end"})
         _drain_until_end(ws)
+
+
+def test_reset_drops_partial_audio_packet(client: TestClient) -> None:
+    """A half-filled chunk must not leak into the new epoch (barge-in hygiene)."""
+    with client.websocket_connect("/ws/audio") as ws:
+        _start(ws, "carry-1")
+        ws.send_bytes(b"\x01\x02" * 100)  # 200 bytes, below the 640-byte chunk
+        ws.send_json({"type": "reset"})
+        for _ in range(400):
+            message = ws.receive_json()
+            if message["type"] == "reset_ack":
+                break
+        else:  # pragma: no cover - diagnostic
+            raise AssertionError("no reset_ack")
+        first_after = _next_frame(ws)
+        assert first_after["seq"] == 0
+        assert first_after["epoch"] == 1
+        ws.send_json({"type": "end"})
+        _drain_until_end(ws)
+
+    counters = client.get("/metrics").json()["counters"]
+    assert counters["ws_audio_reset_carry_dropped_bytes_total"] == 200
 
 
 def test_end_flushes_final_frame_then_end_message(client: TestClient) -> None:
@@ -240,7 +263,6 @@ def _wait_for(predicate, timeout: float = 3.0, interval: float = 0.02) -> bool:
             return True
         time.sleep(interval)
     return False
-
 
 def test_metrics_are_recorded_after_a_stream(client: TestClient) -> None:
     with client.websocket_connect("/ws/audio") as ws:

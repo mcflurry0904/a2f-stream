@@ -265,6 +265,12 @@ async def _receive_loop(
                 ResetCommand.model_validate(raw)
             except ValidationError as exc:
                 raise ProtocolError(ErrorCode.BAD_MESSAGE, "invalid reset command") from exc
+            # Drop the partially buffered packet so pre-barge-in PCM cannot leak
+            # into the new epoch.
+            pending = chunker.pending_bytes
+            chunker.reset()
+            if pending:
+                metrics.inc("ws_audio_reset_carry_dropped_bytes_total", pending)
             await _handle_reset(ws, lock, session, metrics)
         elif command_type == "end":
             try:

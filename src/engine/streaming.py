@@ -208,21 +208,35 @@ class StreamingA2FEngine(BaseA2FEngine):
         }
 
     # -- helpers ------------------------------------------------------------
-    async def _wait_until(self, deadline: float) -> None:
-        """Sleep until ``deadline`` with sub-millisecond accuracy.
+    _MAX_WAIT_ITERATIONS = 64
 
-        ``asyncio.sleep`` is quantised by the event loop clock, which on Windows
-        only advances ~65 times per second. Waiting in coarse sleeps and then
-        spinning for at most ``ENGINE_SPIN_WAIT_MS`` gives a stable 60 FPS grid
-        without busy-waiting for a whole frame interval.
+    async def _wait_until(self, deadline: float) -> None:
+        """Wait until ``deadline`` without ever blocking the event loop.
+
+        ``asyncio.sleep`` may return early (spurious timer wakeups, coarse OS
+        timers), so a single sleep is not enough: returning early emits a frame
+        ahead of the grid and pushes the next deadline further out, which shows
+        up as bursty delivery. Re-checking the deadline in a loop keeps the
+        emission grid stable while still yielding on every iteration.
+
+        ``ENGINE_SPIN_WAIT_MS`` defaults to ``0.0``: any in-coroutine busy-wait
+        would stall every other session on the loop. A non-zero value is only
+        useful for single-session profiling.
         """
         spin = self._spin_wait_s
-        while True:
+        if spin <= 0.0:
+            for _ in range(self._MAX_WAIT_ITERATIONS):
+                remaining = deadline - now_s()
+                if remaining <= 0:
+                    return
+                await asyncio.sleep(remaining)
+            return
+        for _ in range(self._MAX_WAIT_ITERATIONS):
             remaining = deadline - now_s()
             if remaining <= 0:
                 return
-            if spin <= 0.0 or remaining > spin:
-                await asyncio.sleep(max(0.0, remaining - spin))
+            if remaining > spin:
+                await asyncio.sleep(remaining - spin)
                 continue
             while now_s() < deadline:
                 pass

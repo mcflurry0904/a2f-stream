@@ -232,9 +232,9 @@
 | 命令 | 结果 |
 |---|---|
 | `python scripts/check_phase1.py` | 8 项 PASS（31 模块可导入；73 导入边 / 71 运行时边无环；0 分层违规；105 个可调用对象全注解；55 个文本文件 UTF-8/无 BOM/LF；mock 引擎未导入任何 GPU 模块） |
-| `pytest tests/unit/` | **89 passed**（契约 29 + 阶段 2 新增 60） |
+| `pytest tests/unit/` | **90 passed**（契约 29 + 阶段 2 新增 61） |
 | `mypy`（strict + pydantic 插件） | `Success: no issues found in 31 source files` |
-| `python tests/test_stream_client.py` | 10 项检查全部 PASS：TTFT **3.3–6.4 ms**、稳态 **60.00–60.17 FPS**、帧间隔 p50 **16.66 ms** / p90 **16.90 ms**、reset 延迟 **0.34–0.39 ms**、reset 后 `seq=0/epoch=1`、PTS 误差 0 |
+| `python tests/test_stream_client.py` | 10 项检查全部 PASS：TTFT **3.7–3.8 ms**、稳态 **59.98–60.02 FPS**、帧间隔 p50 **16.73–16.77 ms** / p90 **17.3–17.9 ms**、reset 延迟 **0.26–1.38 ms**、reset 后 `seq=0/epoch=1`、PTS 误差 0 |
 | `GET /health` | `200 {"status":"ok","phase":2,"engine_type":"mock","sessions_active":0,"data_dir_writable":true,...}` |
 | `GET /metrics` | `200`，包含 counters / gauges / timings / runtime / sessions（见 §9.5 实测片段） |
 | 阶段边界 | `/ws/rtc`、`/workbench/`、`/tv/` 均返回 `404`（阶段 3 交付） |
@@ -249,7 +249,22 @@
 6. **协议边界**：`render_mode="headless"` 在阶段 2 返回 `error(not_implemented)`；模型解析统一走 `src/core/models.py` 沙箱（拒绝绝对路径/盘符/`..`/非 `.glb`），`started` 回填 `morph_targets_found/missing`。
 7. **可观测性**：`/metrics` 输出 `blendshape_frames_total`、`audio_bytes_in_total`、`reset_commands_total`、`end_commands_total`、`ws_ttff_ms`、`reset_latency_ms`、`sessions_active`、`ws_audio_active` 等；`/api/sessions` 附带引擎统计（队列丢弃、尾帧、迟到帧）。
 8. **资源释放**：连接 `finally` 中取消发送任务 → 注销会话 → `SessionContext.aclose()`（幂等关闭引擎）；应用 `lifespan` 关闭时回收全部会话与线程池；后台 sweeper 每 10 s 清理超时空闲会话。
-9. **时钟精度（本轮实测发现）**：Windows 上 `time.monotonic()` 只有 ~65 Hz，导致服务端 TTFF/reset 指标恒为 0、`asyncio.sleep` 抖动最高 16 ms、帧间隔 p90 达 27.9 ms。改为 `time.perf_counter()` + 进程级 `timeBeginPeriod(1)`（Windows 10 2004+ 仅影响本进程）+ `ENGINE_SPIN_WAIT_MS=2` 尾部精调后，帧间隔 p50 **16.66 ms** / p90 **16.90 ms**，服务端可测出 0.01 ms 级 reset 延迟。该处理在 Linux/AutoDL 上自动退化（`timeBeginPeriod` 为 no-op）。
+9. **时钟精度（本轮实测发现）**：Windows 上 `time.monotonic()` 只有 ~65 Hz（`asyncio` 定时器堆也基于它），导致服务端 TTFF/reset 指标恒为 0、`asyncio.sleep` 抖动最高 16 ms。改为 `time.perf_counter()` + 进程级 `timeBeginPeriod(1)` 后，仍需处理 `asyncio.sleep` **提前返回**的问题（实测请求 13.8 ms 只睡了 0.3 ms，会造成成簇出帧）。`_wait_until` 改为在 deadline 前循环 `await asyncio.sleep(remaining)`（每次迭代都让出事件循环，最多 64 次），帧间隔从 p50 21.9 ms / p90 31.3 ms 收敛到 p50 **16.75 ms** / p90 **17.6 ms**，且**全程无忙等**（`ENGINE_SPIN_WAIT_MS` 默认 `0.0`，忙等分支仅在单会话剖析时手动开启）。该处理在 Linux/AutoDL 上自动退化（`timeBeginPeriod` 为 no-op）。
+
+### 9.3 SPEC 阶段 2 验收对照
+
+| 验收标准 | 证据 | 结果 |
+|---|---|---|
+| 纯 CPU 下 `pytest tests/unit/` 100% 通过 | 90 passed（契约 29 + 阶段 2 新增 61） | ✅ |
+| `test_stream_client.py` 接收帧率 58–62 FPS | 稳态 59.98–60.02 FPS；帧间隔 p90 17.3–17.9 ms | ✅ |
+| 打印 TTFT | 3.7–3.8 ms（另计入 `/metrics` 的 `ws_ttff_ms`） | ✅ |
+| `reset` 后 100 ms 内清空旧帧并重置序列号 | 客户端测得 0.26–1.38 ms；首帧 `seq=0 epoch=1 pts_ms=0`；单测覆盖 250 ms 慢推理场景与半包丢弃 | ✅ |
+| `/health` 与 `/metrics` 返回合法 JSON | 见 §9.1 与 §9.5 | ✅ |
+| 不提前实现阶段 3 | 无 `src/rtc` 实现、无 `web/` 页面、`/ws/rtc` 未注册 | ✅ |
+
+### 9.4 阶段 2 的 `TODO(VERIFY_ON_CLOUD)` 索引
+
+仍为 **0**：`ENGINE_TYPE=real` 在本阶段直接返回 `engine_unavailable`，`src/engine/real.py` 与 GPU 相关核对项留待阶段 5（清单见 §4）。
 
 ### 9.5 实测输出片段
 
@@ -257,10 +272,10 @@
 $ python tests/test_stream_client.py
 started             : fps=60 arkit=52 engine=mock
 audio pushed        : 6.02 s (301 chunks of 20 ms)
-TTFT                : 3.30 ms
-steady FPS          : 60.00  (frames=232)
-frame interval      : p50=16.67 ms  p90=16.97 ms  max=25.28 ms
-reset latency       : 0.39 ms
+TTFT                : 3.77 ms
+steady FPS          : 60.01  (frames=231)
+frame interval      : p50=16.76 ms  p90=17.31 ms  max=18.76 ms
+reset latency       : 0.26 ms
 reset first frame   : seq=0 epoch=1 pts_ms=0.0
 max PTS error       : 0.000000 ms
 RESULT: PASS
@@ -282,17 +297,11 @@ $ curl http://127.0.0.1:6011/metrics
  "sessions":[]}
 ```
 
-### 9.3 SPEC 阶段 2 验收对照
+### 9.6 阶段 2 评审修正（review #2）
 
-| 验收标准 | 证据 | 结果 |
+| # | 评审意见 | 修正 |
 |---|---|---|
-| 纯 CPU 下 `pytest tests/unit/` 100% 通过 | 89 passed（契约 29 + 阶段 2 新增 60） | ✅ |
-| `test_stream_client.py` 接收帧率 58–62 FPS | 稳态 60.00 FPS；帧间隔 p90 16.90 ms | ✅ |
-| 打印 TTFT | 3.3–6.4 ms（另计入 `/metrics` 的 `ws_ttff_ms`） | ✅ |
-| `reset` 后 100 ms 内清空旧帧并重置序列号 | 客户端测得 0.34–0.39 ms；首帧 `seq=0 epoch=1 pts_ms=0`；单测覆盖 250 ms 慢推理场景 | ✅ |
-| `/health` 与 `/metrics` 返回合法 JSON | 见 §9.1 与验收输出 | ✅ |
-| 不提前实现阶段 3 | 无 `src/rtc` 实现、无 `web/` 页面、`/ws/rtc` 未注册 | ✅ |
+| 1 | `tests/unit/test_ws_audio.py` 缺 `import time` | 补上模块级 `import time`（`_wait_for()` 使用 `time.sleep`） |
+| 2 | `reset` 时 `AudioChunker` 残留半包 | `_receive_loop()` 处理 `reset` 时先 `chunker.reset()`，并按丢弃字节数打点 `ws_audio_reset_carry_dropped_bytes_total`；新增单测 `test_reset_drops_partial_audio_packet` 断言 200 B 残包被丢弃且 reset 后首帧 `seq=0/epoch=1` |
+| 3 | 协程内忙等会阻塞事件循环 | `ENGINE_SPIN_WAIT_MS` 默认改为 `0.0`（`configs/settings.py` + `.env.example`）；`_wait_until()` 改为纯 `await asyncio.sleep()` 的 deadline 循环（最多 64 次迭代）。实测 3 轮：59.98 / 60.02 / 60.01 FPS，帧间隔 p50 16.73–16.77 ms、p90 17.3–17.9 ms |
 
-### 9.4 阶段 2 的 `TODO(VERIFY_ON_CLOUD)` 索引
-
-仍为 **0**：`ENGINE_TYPE=real` 在本阶段直接返回 `engine_unavailable`，`src/engine/real.py` 与 GPU 相关核对项留待阶段 5（清单见 §4）。

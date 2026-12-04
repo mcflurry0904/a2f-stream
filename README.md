@@ -84,7 +84,7 @@ curl.exe http://127.0.0.1:6006/metrics
 
 ```text
 [PASS] imports (31 modules)
-[PASS] acyclic imports (73 edges, 71 runtime)
+[PASS] acyclic imports (78 edges, 76 runtime)
 [PASS] layering rules (71 runtime edges)
 [PASS] abstract contracts (39 abstract members)
 [PASS] type annotations (105 callables)
