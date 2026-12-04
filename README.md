@@ -1,0 +1,138 @@
+# a2f-stream
+
+基于 **NVIDIA Audio2Face-3D** 的实时数字人面部驱动与音画同步推流服务。
+
+本仓库按 [SPEC.md](SPEC.md) 的 5 个阶段推进，并严格遵守 [AGENT.md](AGENT.md) 的工程红线与分阶段评审纪律。
+
+---
+
+## 当前状态
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| 阶段 1 | 架构设计、协议契约与接口定义 | ✅ **已完成，等待评审** |
+| 阶段 2 | 后端核心引擎 + Mock 闭环 + 单元测试 | ⬜ 未开始（评审通过后进入） |
+| 阶段 3 | 管线 1 闭环（`/workbench` + `/tv` + WebRTC 信令） | ⬜ 未开始 |
+| 阶段 4 | 管线 2 闭环（无头渲染 + 音画合流推流） | ⬜ 未开始 |
+| 阶段 5 | AutoDL 真实引擎封装 + 部署脚本 + Review 文档 | ⬜ 未开始 |
+
+> 阶段 1 只交付**设计、契约与接口**，仓库中不包含阶段 2 起的业务实现。所有契约都可通过静态检查和契约测试验证。
+
+---
+
+## 阶段 1 交付物
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 目录树、双管线 Mermaid 时序图、`/tv` 共用机制、PTS 同步、reset 清队列方案、验收对照
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — `/ws/audio`、`/ws/rtc`、HTTP 运维接口的字段级契约与错误码
+- 接口定义：
+  - [src/engine/base.py](src/engine/base.py) — `BaseA2FEngine`（ABC）
+  - [src/pipeline/base.py](src/pipeline/base.py) — `BaseRenderer`、`BaseStreamPublisher`、`HeadlessMediaPipeline`
+  - [src/core/session.py](src/core/session.py) — `SessionContext` / `SessionStats` / `SessionResetResult`
+  - [src/rtc/base.py](src/rtc/base.py) — `MediaChannel` / `MediaBroadcaster` / 信令契约
+  - [src/core/queues.py](src/core/queues.py) — 有界队列协议与 reset 规则
+  - [src/schemas/protocol.py](src/schemas/protocol.py) — Pydantic 数据契约
+- [configs/arkit.py](configs/arkit.py) — 标准 52 个 ARKit blendshape 名称（唯一事实来源）
+- [configs/settings.py](configs/settings.py) + [.env.example](.env.example) — 全部配置项与默认值
+- [REVIEW_NOTES.md](REVIEW_NOTES.md) — 架构权衡、自测结果、评审关注点
+
+---
+
+## 快速验证（本地，纯 CPU）
+
+要求 Python 3.11+（当前在 Python 3.12.10 / Windows 验证）。
+
+```powershell
+# Windows PowerShell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+
+# 架构自检：导入、无循环依赖、分层规则、ABC 完整性、类型注解、数据契约
+.venv\Scripts\python.exe scripts\check_phase1.py
+
+# 契约测试
+.venv\Scripts\python.exe -m pytest
+
+# 严格类型检查
+.venv\Scripts\python.exe -m mypy
+```
+
+```bash
+# Linux / macOS
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+python scripts/check_phase1.py
+pytest
+mypy
+```
+
+预期输出：
+
+```text
+[PASS] imports (19 modules)
+[PASS] acyclic imports (20 edges, 18 runtime)
+[PASS] layering rules (18 runtime edges)
+[PASS] abstract contracts (39 abstract members)
+[PASS] type annotations (86 callables)
+[PASS] data contracts (52 ARKit names, ws/rtc models)
+PHASE 1 CHECKS PASSED
+```
+
+---
+
+## 架构速览
+
+```mermaid
+flowchart LR
+    WB["/workbench<br/>浏览器渲染 + 采集"] -->|"PCM / weights"| WS["FastAPI /ws/audio"]
+    UP["上游系统<br/>实时 PCM"] --> WS
+    WS --> ENG["A2FEngine<br/>Mock / Real"]
+    ENG --> WGT["60 FPS ARKit weights"]
+    WGT --> WB
+    WGT --> HEAD["HeadlessPipeline<br/>渲染 + 48k 音频"]
+    WB -->|"WebRTC 推流"| CH["MediaChannel"]
+    HEAD --> CH
+    CH -->|"WebRTC 订阅"| TV["/tv 统一播放端"]
+```
+
+两条管线共用同一个 `/tv`：它们都只向 `MediaChannel` 发布统一的 `VideoPacket` / `AudioPacket`，订阅端只关心频道号。详见 [docs/ARCHITECTURE.md §7](docs/ARCHITECTURE.md)。
+
+---
+
+## 目录
+
+```text
+configs/        # 52 ARKit 常量、pydantic-settings 配置
+docs/           # 架构与协议文档
+src/
+  api/          # FastAPI 路由（阶段 2/3 实现）
+  core/         # 队列、媒体包、执行器/指标协议、SessionContext
+  engine/       # BaseA2FEngine（Mock/Real 实现在阶段 2/5）
+  pipeline/     # BaseRenderer / BaseStreamPublisher（阶段 4 实现）
+  rtc/          # MediaChannel / 信令契约（阶段 3 实现）
+  schemas/      # 线上协议模型
+scripts/        # check_phase1.py（后续新增 AutoDL 自检脚本）
+tests/          # 契约测试（阶段 2 起扩展为单元/压测）
+web/            # workbench / tv（阶段 3）
+assets/models/  # 示例 ARKit .glb（阶段 3）
+```
+
+---
+
+## 关键红线（摘自 AGENT.md）
+
+- 不确定的第三方 SDK 接口一律抽象隔离并标注 `# TODO(VERIFY_ON_CLOUD)`，禁止编造。
+- 协程内禁止同步 CPU/GPU 重计算，必须走线程池/子进程。
+- 所有流式缓冲必须有界并实现背压（丢最旧 + 指标）。
+- 每个客户端独立 `SessionContext`，禁止全局可变状态污染。
+- 配置全部来自环境变量 / `.env`；`ENGINE_TYPE=mock` 时不得加载 TensorRT/CUDA。
+
+---
+
+## 下一阶段入口条件
+
+阶段 1 评审通过（明确回复“通过”）后进入阶段 2：
+
+1. 实现 `configs/`、`schemas/`、`core/` 的可运行版本；
+2. 实现 `MockA2FEngine` 与 `/ws/audio` 服务；
+3. 交付 `tests/unit/` 与 `tests/test_stream_client.py`，满足 SPEC 阶段 2 的 58–62 FPS、TTFT 与 100ms reset 验收。

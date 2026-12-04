@@ -1,0 +1,60 @@
+# --- Python ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+*.egg
+build/
+dist/
+.eggs/
+
+# --- virtualenv / tooling ------------------------------------------------
+.venv/
+venv/
+env/
+.conda/
+.python-version
+
+# --- type check / test / lint caches ------------------------------------
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+results/
+*.junit.xml
+
+# --- secrets / local environment ----------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# --- runtime data --------------------------------------------------------
+# DATA_DIR default; AutoDL uses /root/autodl-tmp/a2f-stream (outside the repo)
+.local_data/
+logs/
+*.log
+*.sqlite3
+*.db-journal
+
+# model weights / compiled TensorRT engines are never committed
+# (SM-architecture-specific artifacts must stay on the target GPU host)
+assets/models/*.engine
+assets/models/*.trt
+assets/models/*.onnx
+assets/models/*.pt
+assets/models/*.safetensors
+
+# --- editor / OS ---------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

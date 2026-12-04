@@ -1,0 +1,28 @@
+[project]
+name = "a2f-stream"
+version = "0.1.0"
+description = "Realtime NVIDIA Audio2Face-3D blendshape and A/V streaming service"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.5,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "mypy>=1.13",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["configs", "src"]
+plugins = ["pydantic.mypy"]
+warn_unused_ignores = true

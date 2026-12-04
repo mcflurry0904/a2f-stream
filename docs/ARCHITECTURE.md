@@ -1,0 +1,536 @@
+# a2f-stream 架构设计（阶段 1）
+
+> 状态：**阶段 1 交付物，等待评审**。本文只描述架构、契约与接口；阶段 2 起的业务实现尚未进入仓库。
+>
+> 关联文档：[SPEC.md](../SPEC.md)、[AGENT.md](../AGENT.md)、[PROTOCOL.md](./PROTOCOL.md)、[REVIEW_NOTES.md](../REVIEW_NOTES.md)
+
+---
+
+## 1. 阶段目标与交付范围
+
+阶段 1 的交付物：
+
+1. 最终目录树（本文 §2）
+2. 双管线 Mermaid 时序图，含 PTS 同步与 WebRTC 信令流转（本文 §4–§7）
+3. `BaseA2FEngine` / `BaseRenderer` / `SessionContext` 的完整 Python ABC/Protocol 签名
+   - [src/engine/base.py](../src/engine/base.py)
+   - [src/pipeline/base.py](../src/pipeline/base.py)
+   - [src/core/session.py](../src/core/session.py)
+   - 媒体总线与信令契约：[src/rtc/base.py](../src/rtc/base.py)
+   - 有界队列与 reset 规则：[src/core/queues.py](../src/core/queues.py)
+   - 数据契约（Pydantic）：[src/schemas/protocol.py](../src/schemas/protocol.py)
+4. 打断（`reset`）清队列方案（本文 §11）
+
+验收标准对照见 §14。所有接口均带完整类型注解，静态检查与自检脚本结果见 §14 与 [REVIEW_NOTES.md](../REVIEW_NOTES.md)。
+
+---
+
+## 2. 目录树
+
+### 2.1 阶段 1 实际结构（当前仓库）
+
+```text
+a2f-stream/
+├── AGENT.md
+├── SPEC.md
+├── README.md
+├── REVIEW_NOTES.md
+├── pyproject.toml                 # pytest / mypy 配置
+├── .env.example                   # 配置契约（与 configs.settings.Settings 一一对应）
+├── .gitignore
+├── requirements-base.txt
+├── requirements-dev.txt
+├── requirements-autodl.txt
+├── configs/
+│   ├── __init__.py
+│   ├── arkit.py                   # 标准 52 ARKit 名称（唯一事实来源）
+│   └── settings.py                # pydantic-settings 配置契约
+├── docs/
+│   ├── ARCHITECTURE.md            # 本文
+│   └── PROTOCOL.md                # 数据/信令协议
+├── src/
+│   ├── __init__.py
+│   ├── api/
+│   │   └── __init__.py            # 阶段 3+ 路由清单（契约）
+│   ├── core/
+│   │   ├── __init__.py
+│   │   ├── execution.py           # TaskExecutor（线程池）协议
+│   │   ├── media.py               # VideoPacket / AudioPacket
+│   │   ├── metrics.py             # MetricsSink 协议
+│   │   ├── queues.py              # BoundedQueue 协议 + DropPolicy + reset 规则
+│   │   └── session.py             # SessionContext / SessionStats / SessionResetResult
+│   ├── engine/
+│   │   ├── __init__.py
+│   │   └── base.py                # BaseA2FEngine
+│   ├── pipeline/
+│   │   ├── __init__.py
+│   │   └── base.py                # BaseRenderer / BaseStreamPublisher / HeadlessMediaPipeline
+│   ├── rtc/
+│   │   ├── __init__.py
+│   │   └── base.py                # MediaChannel / MediaBroadcaster / SignalingHub
+│   └── schemas/
+│       ├── __init__.py
+│       └── protocol.py            # /ws/audio、/ws/rtc 的 Pydantic 契约
+├── scripts/
+│   └── check_phase1.py            # 阶段 1 自检：导入、分层、循环依赖、注解、契约
+├── tests/
+│   └── unit/
+│       └── test_phase1_contracts.py
+├── web/
+│   ├── workbench/                 # 阶段 3：实验台
+│   ├── tv/                        # 阶段 3：电视机
+│   └── shared/                    # 阶段 3：共享信令客户端
+└── assets/
+    └── models/                    # 阶段 3：示例 ARKit .glb
+```
+
+### 2.2 阶段 2–5 将新增的实现文件（不改动阶段 1 契约）
+
+```text
+src/
+├── main.py                        # uvicorn 入口（阶段 3）
+├── api/
+│   ├── app.py                     # create_app / lifespan / 静态托管（阶段 3）
+│   ├── audio_ws.py                # /ws/audio（阶段 2）
+│   ├── rtc_ws.py                  # /ws/rtc（阶段 3）
+│   └── ops.py                     # /health /metrics /api/*（阶段 2）
+├── core/
+│   ├── audio.py                   # AudioChunker / AudioRingBuffer / 重采样（阶段 2）
+│   ├── clock.py                   # MediaClock / PTS（阶段 2）
+│   ├── executor.py                # ThreadPoolExecutor 实现（阶段 2）
+│   ├── metrics.py                 # MetricsRegistry 实现（阶段 2，保留协议）
+│   ├── models.py                  # .glb 沙箱解析与 ARKit 权重检测（阶段 2）
+│   └── session_manager.py         # 会话注册 / 上限 / 空闲回收（阶段 2）
+├── engine/
+│   ├── streaming.py               # 有界缓冲 + 60 FPS 调度 + 尾帧（阶段 2）
+│   ├── mock.py                    # MockA2FEngine（阶段 2）
+│   ├── real.py                    # RealA2FEngine（阶段 5，延迟导入）
+│   └── factory.py                 # ENGINE_TYPE 选择（阶段 2）
+├── pipeline/
+│   ├── renderer.py                # MockHeadlessRenderer（阶段 4）
+│   ├── headless.py                # HeadlessPipeline（阶段 4）
+│   ├── publisher.py               # WebRTCStreamPublisher / RTMP 预留（阶段 4）
+│   └── ...
+├── rtc/
+│   ├── channel.py                 # MediaChannel 实现（阶段 3）
+│   ├── tracks.py                  # ChannelVideoTrack / ChannelAudioTrack（阶段 3）
+│   ├── relay.py                   # 浏览器推流 -> 频道（阶段 3）
+│   └── hub.py                     # aiortc PeerConnection / 信令（阶段 3）
+web/
+├── workbench/index.html|app.js|styles.css      # 阶段 3
+├── tv/index.html|app.js|styles.css             # 阶段 3
+└── shared/signaling.js                         # 阶段 3
+scripts/
+├── check_autodl_env.py            # 阶段 5
+├── setup_autodl.sh                # 阶段 5
+└── make_demo_glb.py               # 阶段 3（生成 52 morph target 的示例模型）
+tests/
+├── test_stream_client.py          # 阶段 2 压测脚本（TTFT / FPS / reset 延迟）
+└── test_headless_pipeline.py      # 阶段 4 端到端脚本
+assets/models/arkit_demo.glb       # 阶段 3 示例资产
+```
+
+---
+
+## 3. 分层与依赖规则（验收项：无循环依赖）
+
+| 层 | 允许在**运行时**依赖 | 说明 |
+|---|---|---|
+| `configs` | 仅标准库 + pydantic | 配置与 ARKit 常量，最底层 |
+| `src.schemas` | `configs` | 线上协议模型（Pydantic） |
+| `src.core` | `configs`、`src.schemas` | 会话、队列、媒体包、执行器/指标协议 |
+| `src.engine` | `configs`、`src.schemas`、`src.core` | 引擎实现 |
+| `src.rtc` | `configs`、`src.schemas`、`src.core` | 媒体总线 / WebRTC |
+| `src.pipeline` | `configs`、`src.schemas`、`src.core`、`src.rtc` | 渲染与推流编排 |
+| `src.api` | 以上全部 | FastAPI 入口 |
+
+关键约束：
+
+- `src.core` **不允许运行时导入** `src.engine` / `src.pipeline` / `src.rtc`。
+  `SessionContext` 对引擎与无头管线的引用放在 `if TYPE_CHECKING:` 中，既获得完整类型检查，又不产生运行时依赖。
+- `src.rtc` 不允许导入 `src.engine` / `src.pipeline`；媒体总线只认识 `VideoPacket` / `AudioPacket`。
+- `src.schemas` / `configs` 不导入任何 `src.*` 实现。
+
+自检结果（`python scripts/check_phase1.py`）：19 个模块全部可导入；20 条导入边（其中 18 条运行时边）无环；分层规则 0 违规。
+
+---
+
+## 4. 双管线总体架构
+
+```mermaid
+flowchart LR
+    subgraph P1["管线 1：Mock 端到端实验台（本地）"]
+        AUDIO1["本地音频文件<br/>wav/mp3"] --> DEC["浏览器解码<br/>16k s16 mono"]
+        DEC -->|"WebSocket PCM"| WS1["/ws/audio"]
+        WS1 --> ENG1["A2FEngine"]
+        ENG1 -->|"60 FPS weights JSON"| MODEL["Three.js 模型<br/>52 ARKit morph targets"]
+        MODEL --> CANVAS["canvas.captureStream()"]
+        DEC --> WAD["MediaStreamAudioDestinationNode"]
+        CANVAS --> PUB["浏览器 Publisher<br/>canvas video + audio"]
+        WAD --> PUB
+    end
+
+    subgraph P2["管线 2：生产级无头服务（AutoDL）"]
+        UP["上游系统<br/>实时 PCM"] -->|"WebSocket"| WS2["/ws/audio"]
+        WS2 --> ENG2["A2FEngine<br/>Mock / Real"]
+        ENG2 -->|"60 FPS weights"| HEAD["HeadlessPipeline"]
+        HEAD --> REN["HeadlessRenderer<br/>线程池"]
+        HEAD --> MUX["音频重采样 48k + PTS"]
+        REN --> MEDIA2["VideoPacket"]
+        MUX --> MEDIA3["AudioPacket"]
+    end
+
+    PUB -->|"WebRTC offer/answer"| SIG["/ws/rtc<br/>SignalingHub"]
+    MEDIA2 --> CH["MediaChannel<br/>channel_id"]
+    MEDIA3 --> CH
+    SIG --> CH
+    CH -->|"WebRTC tracks"| TV["/tv<br/>统一播放端"]
+```
+
+两条管线只在 **`MediaChannel`** 汇合：管线 1 是“浏览器采集后回传”，管线 2 是“服务端渲染后直接发布”。`/tv` 对二者完全无感知。
+
+---
+
+## 5. 管线 1 时序图（`/workbench` + `/tv`）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant WB as /workbench 浏览器
+    participant WS as FastAPI /ws/audio
+    participant ENG as A2FEngine
+    participant SIG as FastAPI /ws/rtc
+    participant CH as MediaChannel
+    participant TV as /tv 浏览器
+
+    WB->>WS: start {session_id, sample_rate:16000, channels:1, render_mode:"none"}
+    WS->>ENG: start(EngineStartRequest)
+    WS-->>WB: started {channel, fps:60, arkit_count:52}
+    loop 每 20~40ms（允许不规则包长）
+        WB->>WS: 二进制 PCM（16k / s16le / mono）
+        WS->>ENG: feed_audio(chunk)
+        ENG-->>WS: EngineFrame(seq, pts_ms, epoch, weights[52])
+        WS-->>WB: BlendshapeFrame(JSON, 60 FPS)
+        WB->>WB: morphTargetInfluences 插值 + 眨眼
+    end
+
+    Note over WB,SIG: 浏览器作为 WebRTC 推流端
+    WB->>SIG: offer (role=publisher, channel)
+    SIG->>CH: set_publisher + 接收 video/audio track
+    SIG-->>WB: answer + ICE（trickle）
+    WB-->>CH: 浏览器编码后的 canvas 视频 + 混音音频
+
+    Note over TV,SIG: 任意时刻可订阅同一 channel
+    TV->>SIG: offer (role=subscriber, channel, recvonly video+audio)
+    SIG->>CH: subscribe(video, audio)
+    SIG-->>TV: answer + ICE
+    CH-->>TV: RTP 视频/音频（订阅端按 PTS 节奏发送）
+
+    WB->>WS: {"type":"end"}
+    WS->>ENG: end_stream()
+    ENG-->>WS: 尾帧 is_final=true
+    WS-->>WB: {"type":"end"}，随后 close(1000)
+```
+
+要点：
+
+- 浏览器只把 PCM 推给后端换取 weights；画面由浏览器自身的 Three.js 渲染，后端不做无头渲染。
+- 推流（canvas + 音频）与 weights 流是两条独立通道，但都由同一个 `start` 建立；阶段 3 会在同一时刻启动音频播放与 WebRTC 采集以控制 A/V 偏差。
+- `/tv` 订阅与管线 2 完全一致（§7）。
+
+---
+
+## 6. 管线 2 时序图（无头渲染 + 音画合流 + WebRTC 推流）
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UP as 上游 WS 客户端
+    participant WS as FastAPI /ws/audio
+    participant ENG as A2FEngine
+    participant PIPE as HeadlessPipeline
+    participant REN as HeadlessRenderer
+    participant CH as MediaChannel
+    participant TV as /tv 浏览器
+
+    UP->>WS: start {session_id, model_id, render_mode:"headless", publish_channel?}
+    WS->>ENG: start(EngineStartRequest{model_path})
+    WS->>CH: get_or_create(channel, kind="headless")
+    WS->>PIPE: start()（视频环 + 音频环共享 t0）
+    WS-->>UP: started {channel, model_path, morph_targets_found/missing}
+    loop 实时音频（20~40ms 包）
+        UP->>WS: PCM（16k / s16le / mono）
+        WS->>ENG: feed_audio(chunk)
+        WS->>PIPE: push_audio(chunk) → 重采样 48k → 有界环形缓冲
+        ENG-->>WS: EngineFrame(60 FPS, weights[52])
+        WS->>PIPE: update_weights(latest)
+    end
+    loop 视频环（RENDER_FPS，默认 30）
+        PIPE->>REN: render(latest_weights, pts=index*1000/fps)
+        REN-->>PIPE: RenderFrame(RGB24)
+        PIPE->>CH: VideoPacket(pts_ms)
+    end
+    loop 音频环（20ms）
+        PIPE->>CH: AudioPacket(48k mono s16, pts=sample_cursor)
+    end
+    TV->>CH: subscribe(video+audio) → WebRTC tracks
+    CH-->>TV: 音画同步 RTP
+    UP->>WS: {"type":"reset"}
+    WS->>ENG: reset()（epoch+1，清队列）
+    WS->>PIPE: reset()（清音频环、权重归零）
+    WS->>CH: reset_media(epoch)（清空订阅队列）
+```
+
+要点：
+
+- 引擎固定 60 FPS 产出 weights；渲染器默认 30 FPS（`RENDER_FPS` 可配），渲染时读取“最新权重”（latest-wins，不排队）。
+- 没有订阅者时默认跳过渲染以节省 CPU（`RENDER_WHEN_IDLE=false`），音频时间轴仍按实时推进，保证新订阅者接入后 A/V 不漂移。
+- 非 `reset` 的常规停止通过 `end` 触发引擎尾帧（`MOCK_TAIL_PADDING_MS`，默认 300ms）。
+
+---
+
+## 7. `/tv` 如何同时服务两条管线（验收项 1）
+
+**结论：两条管线共用同一个 `/tv` 页面、同一个 `/ws/rtc` 信令端点和同一个频道命名空间。** 具体机制：
+
+1. **统一媒体总线**：`src/rtc/base.py::MediaChannel` 只承载两种标准包：
+   - `VideoPacket`：RGB24 字节，`width/height/pts_ms`
+   - `AudioPacket`：s16le PCM 字节（无头管线统一为单声道 48 kHz），`sample_rate/channels/pts_ms`
+   管线 1 的浏览器媒体由服务端中继（解码 → 标准化 → 发布），管线 2 的无头渲染直接发布同样的包，`/tv` 无法也无需区分来源。
+2. **统一发布抽象**：管线 2 通过 `BaseStreamPublisher`（WebRTC 实现）发布；管线 1 通过 RTC relay 把浏览器 track 发布到同一个 `MediaChannel`。两者都只调用 `channel.video.publish()` / `channel.audio.publish()`。
+3. **统一订阅路径**：`/tv` 发起 `offer(role=subscriber, channel)`，服务端为每个订阅者创建 `ChannelVideoTrack` + `ChannelAudioTrack`，两条管线共用同一套 track 实现与 PTS 节奏算法。
+4. **统一频道标识**：
+   - 管线 1：`start.publish_channel`（workbench 自动生成，如 `wb-xxxx`），缺省时回退到 `session_id`。
+   - 管线 2：`publish_channel`，缺省等于 `session_id`。
+   - `ChannelState.kind` 仅作 UI 展示（`workbench`/`headless`），不参与播放逻辑。
+5. **同一份前端**：`web/tv` 只依赖 `channel` 和 WebRTC；阶段 3/4 都复用该页面，验收无需两套播放端。
+
+---
+
+## 8. PTS 同步设计
+
+### 8.1 单一时间原点
+
+每个会话创建时记录 `t0 = time.monotonic()`（`MediaClock`）。音频与视频共享 `t0`，因此两者的 `pts_ms` 可直接比较、直接用于 RTP 时间戳。
+
+```mermaid
+flowchart LR
+    T0["session.t0 = monotonic()"] --> A["音频<br/>累计样本 n"]
+    T0 --> V["视频<br/>帧序号 i"]
+    A --> AP["audio.pts_ms = n / 48000 × 1000"]
+    V --> VP["video.pts_ms = i × 1000 / RENDER_FPS"]
+    AP --> MIX["MediaChannel<br/>统一媒体时间轴"]
+    VP --> MIX
+    MIX --> PACE["订阅端 Track 节奏<br/>target = start + (pts - first_pts)/1000"]
+    PACE --> RTP["RTP 时间戳<br/>视频 90kHz / 音频 48kHz"]
+```
+
+### 8.2 音频时间轴
+
+- 引擎输入：任意包长 → `AudioChunker` 重组为 `AUDIO_CHUNK_MS`（默认 20ms）的定长块。
+- 分析：`A2FEngine` 内部统一为 16 kHz mono float32（`ANALYSIS_RATE`），按 `fps` 精确取整消费样本：第 `i` 帧消费到 `round((i+1) * 16000 / 60)` 个样本，避免累计误差。
+- 无头音频输出：重采样到 48 kHz，按 20ms 分块，`pts_ms = 已输出样本数 / 48000 × 1000`，由音频环按墙钟节奏推进；欠载时补零而不是缩短时间轴。
+
+### 8.3 视频时间轴
+
+- 引擎：`pts_ms = seq × 1000 / 60`，`reset` 后 `seq` 与 `pts_ms` 从 0 重新开始。
+- 无头渲染：`pts_ms = frame_index × 1000 / RENDER_FPS`。若渲染落后超过 250ms，直接跳过帧序号追赶墙钟，保证 `pts_ms` 始终与实时轴对齐；订阅端会按新 PTS 发送，不会“越播越慢”。
+- 订阅端节奏：`target_send_time = t_first + (pts_ms - pts_first)/1000`；落后超过 200ms 时丢弃队列中的旧帧追到最新一帧（`ChannelVideoTrack`）。
+
+### 8.4 订阅端时间戳映射
+
+- 视频：`av.VideoFrame.pts = round(pts_ms × 90)`，`time_base = 1/90000`。
+- 音频：`AudioFrame.pts` 按 48 kHz 样本计数递增，`time_base = 1/48000`。
+- 音画对齐由同一 `pts_ms` 轴保证；端到端偏差 = 采集/渲染延迟差 + 编码器延迟，阶段 4 会在 `/tv` 角标与端到端测试中量化（目标 < 120ms）。
+
+### 8.5 为什么不用“收到包就打时间戳”
+
+浏览器推流（管线 1）的音频与视频 RTP 时间戳来自不同随机基线，不能直接比较。服务端在中继时按**同一频道时钟**（`channel.elapsed_ms()`）为两条流打点，从源头上消除基线差异，代价是引入毫秒级中继抖动（由订阅端 PTS 节奏平滑）。
+
+---
+
+## 9. 有界队列与背压（防 OOM）
+
+| 缓冲 | 归属 | 容量（默认） | 策略 | 观测指标 |
+|---|---|---|---|---|
+| 引擎输入环形缓冲 | `A2FEngine` | `ENGINE_MAX_QUEUE_SECONDS=2.0s` @16k | 丢最旧 | `audio.dropped` / `underrun` |
+| 无头音频环形缓冲 | `HeadlessPipeline` | 3s @48k | 丢最旧 | `audio.dropped` |
+| 视频广播（每订阅者） | `MediaChannel` | `RTC_VIDEO_QUEUE_SIZE=8`（约 133ms@60） | 丢最旧 | `video.dropped` |
+| 音频广播（每订阅者） | `MediaChannel` | `RTC_AUDIO_QUEUE_SIZE=32`（640ms） | 丢最旧 | `audio.dropped` |
+| 下行 blendshape | `/ws/audio` 发送任务 | 不排队（最多 1 帧在途） | epoch 丢弃 | `frames_dropped` |
+| 渲染任务 | `HeadlessPipeline` | latest-wins（1 个权重快照） | 覆盖 | `render_skipped` |
+| WebSocket 单条消息 | `/ws/audio` | `WS_MAX_MESSAGE_BYTES=1MiB` | 拒绝并关闭 | `ws_errors_total` |
+| 会话 / 订阅者 | 服务端 | `MAX_SESSIONS=32` / `MAX_SUBSCRIBERS_PER_CHANNEL=16` | 拒绝新建 | `session_rejected` |
+
+所有 FIFO 都实现 [BoundedQueue](../src/core/queues.py) 协议；`put_nowait` 永不抛 `QueueFull`，而是按 `DROP_OLDEST` 驱逐并返回丢弃数量。
+
+---
+
+## 10. 并发与资源模型
+
+```mermaid
+flowchart TB
+    subgraph LOOP["asyncio 事件循环（每进程一个）"]
+        WSIN["WebSocket 收包 / 控制指令"]
+        SEND["60 FPS 发送任务（每会话一个）"]
+        SIG["WebRTC 信令 / ICE"]
+        FAN["MediaChannel 广播"]
+        PACE["Track PTS 节奏"]
+    end
+    subgraph POOL["ThreadPoolExecutor（有界，默认 2~8 线程）"]
+        INFER["引擎推理"]
+        RESAMPLE["大包重采样"]
+        RENDER["无头渲染（Pillow）"]
+    end
+    WSIN -->|"feed_audio"| INFER
+    INFER -->|"EngineFrame"| SEND
+    SEND --> FAN
+    RENDER --> FAN
+    FAN --> PACE
+```
+
+- 协程中**禁止**同步 CPU 密集计算；推理、重采样、渲染统一通过 `TaskExecutor`（`src/core/execution.py`）提交。
+- 每会话独立 `SessionContext`，不存在共享的可变全局状态；应用级注册表（SessionManager / ChannelRegistry / Metrics）由 app 实例持有，便于测试隔离。
+- 客户端断开/超时：`/ws/audio` 在 `finally` 中取消发送任务、注销会话、关闭无头管线与引擎；`/ws/rtc` 在 `finally` 中关闭 `RTCPeerConnection`、退订频道、停止中继任务。
+- 后台清扫任务（阶段 3）定期回收无发布者且无订阅者的频道与空闲会话。
+
+---
+
+## 11. 打断（`reset`）清队列方案
+
+### 11.1 时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 客户端
+    participant RX as /ws/audio 接收任务
+    participant S as SessionContext
+    participant E as A2FEngine
+    participant P as HeadlessPipeline
+    participant CH as MediaChannel
+
+    C->>RX: {"type":"reset"}
+    RX->>S: epoch += 1（先失效旧帧）
+    RX->>E: reset()：清输入环形缓冲、seq/pts/t0 归零、后端状态重置
+    RX->>P: reset()：清 48k 音频环、权重归 rest
+    RX->>CH: reset_media(epoch)：清空所有订阅者队列
+    Note over RX,E: 不等待正在执行的推理；旧 epoch 帧由发送任务直接丢弃
+    RX-->>C: reset_ack {epoch}
+    Note over RX: 后续帧 seq 从 0 开始、pts_ms 从 0 开始
+```
+
+### 11.2 各组件行为
+
+| 组件 | 需要清理的内容 | 方式 | 复杂度 |
+|---|---|---|---|
+| `A2FEngine` | 输入环形缓冲、平滑状态、`seq`/`pts`/`t0` | `ring.clear()` + 状态归位；`epoch += 1` | O(缓冲块数)，缓冲有上限 |
+| `/ws/audio` 发送任务 | 无独立队列，仅在途 1 帧 | 比较 `frame.epoch != session.epoch` → 丢弃 | O(1) |
+| `HeadlessPipeline` | 48k 音频环、最新权重 | `ring.clear()` + `weights = rest` | O(1) |
+| `MediaChannel` | 每个订阅者的视频/音频队列 | `Broadcaster.clear()` 遍历订阅者 | O(订阅者数)，队列有上限 |
+| 订阅端 Track | 旧 PTS 节奏 | 以 reset 后首个包重新锚定 | O(1) |
+| 客户端 | 插值状态/序列号 | 收到 `reset_ack` 后重置；丢弃 epoch 更小的帧 | O(1) |
+
+### 11.3 不变量（实现阶段必须遵守）
+
+- **I1**：所有帧/包都携带 `epoch`；epoch 小于当前值的产物一律丢弃。
+- **I2**：`reset()` 不等待在途推理；引擎只能在短暂的状态锁内完成清理（推理在锁外执行），因此 reset 延迟与 `MOCK_INFER_LATENCY_MS` 无关。
+- **I3**：reset 后 `seq`、`pts_ms` 从 0 重新开始；`reset_ack` 是客户端重置本地状态的唯一信号。
+- **I4**：清空动作全部是“丢引用”，不允许逐帧排空；所有队列都有硬上限，因此最坏耗时可控。
+- **I5**：`reset_ack` 在所有清空动作之后发送；SPEC 阶段 2 要求 `reset → 新序列首帧` ≤ 100ms。
+
+### 11.4 验收测量方案（阶段 2/4）
+
+1. `tests/test_stream_client.py` 在稳定推流时发送 `reset`，记录：
+   - `reset → reset_ack` 延迟（服务端处理 + 网络）；
+   - ack 之后的首帧 `seq` 必须为 `0`，`epoch` 必须等于 ack 中的值；
+   - ack 之后不得再出现旧 epoch 的任何帧；
+   - p95 延迟 ≤ 100ms。
+2. 单元测试使用“慢推理”假引擎（如 200ms）验证：`reset()` 仍在 100ms 内返回，且在途结果被 epoch 检查丢弃。
+3. 阶段 4 端到端测试额外校验：reset 后 `/tv` 收到的音视频 PTS 不回退、旧音频被清空。
+
+---
+
+## 12. 引擎与渲染器契约（摘要）
+
+完整签名见源码；此处仅列出语义要点。
+
+### 12.1 `BaseA2FEngine`（[src/engine/base.py](../src/engine/base.py)）
+
+| 成员 | 语义 |
+|---|---|
+| `fps` | 输出帧率，目标 60 |
+| `analysis_sample_rate` | 引擎内部采样率，A2F-3D 为 16 kHz |
+| `start(request)` | 加载模型 / GPU 后端；失败抛 `EngineUnavailableError` |
+| `feed_audio(pcm) -> int` | 任意包长；返回接受的单声道样本数；有界缓冲 |
+| `end_stream()` | 触发尾部零填充（默认 300ms）与 `is_final` |
+| `read_frame() -> EngineFrame \| None` | 拉取下一帧；结束后返回 `None` |
+| `reset()` | 清缓冲、epoch+1、`seq/pts` 归零；不等待推理 |
+| `aclose()` | 幂等释放线程 / CUDA / TRT 引擎 |
+| `stats()` | 队列、丢弃、推理耗时等指标 |
+
+`MockA2FEngine` 与 `RealA2FEngine` 都在阶段 2/5 实现该接口，上层无感知。
+
+### 12.2 `BaseRenderer`（[src/pipeline/base.py](../src/pipeline/base.py)）
+
+`width` / `height` / `fps` / `render(weights, pts_ms) -> RenderFrame` / `aclose()` / `stats()`。
+渲染在 `TaskExecutor` 中执行；`RenderFrame` 为紧凑 RGB24 + `pts_ms`。
+
+### 12.3 `SessionContext`（[src/core/session.py](../src/core/session.py)）
+
+字段：`session_id`、`channel`、`sample_rate`、`channels`、`render_mode`、`engine`、`model_id`、`model_path`、`emotion_params`、`stats`、`headless`、`epoch`、`released`。
+方法：`reset() -> SessionResetResult`、`aclose()`（幂等）、`snapshot()`、`touch()`、`last_activity/created_at` 属性。
+`reset()` 的调用顺序与 100ms 预算是契约的一部分（§11）。
+
+### 12.4 媒体总线（[src/rtc/base.py](../src/rtc/base.py)）
+
+`MediaChannel` 暴露 `video/audio` 两个 `MediaBroadcaster`、`subscribe()/unsubscribe()`、`set_publisher()/clear_publisher()`、`reset_media(epoch)`、`elapsed_ms()`、`stats()`。
+`SignalingHub`/`SignalingPeer` 只依赖 `MediaChannel`，不依赖任何引擎或渲染实现。
+
+---
+
+## 13. 部署与环境契约
+
+| 项目 | 约定 |
+|---|---|
+| 监听 | `0.0.0.0:6006`（`PORT` 可覆盖） |
+| 运维接口 | `/health`、`/metrics`（JSON）、`/metrics/prometheus`（可选） |
+| 数据盘 | AutoDL：`/root/autodl-tmp/a2f-stream`（存在时自动使用）；本地回退 `./.local_data` |
+| 引擎切换 | `ENGINE_TYPE=mock` 时不得导入 TensorRT/CUDA/torch；`real` 时延迟导入 |
+| TRT 引擎缓存 | 文件名必须包含 SM 架构（如 `sm86`、`sm89`），防止跨卡型加载崩溃（阶段 5） |
+| 环境自检 | `scripts/check_autodl_env.py` 校验驱动/CUDA/TRT/GPU/磁盘（阶段 5） |
+| 公网部署 | 本地/局域网使用 host candidate 即可；跨 NAT 必须配置 `ICE_SERVERS`（STUN/TURN） |
+
+配置项与 `.env.example` 一一对应；代码中不得硬编码端口、路径、超时。
+
+---
+
+## 14. 阶段 1 验收清单对照
+
+| # | SPEC 验收标准 | 交付位置 | 结果 |
+|---|---|---|---|
+| 1 | 明确说明管线 1 与管线 2 如何共用 `/tv` 播放端 | 本文 §4、§5、§6、§7；`src/rtc/base.py` 的 `MediaChannel`/`ChannelRegistry` | ✅ |
+| 2 | 所有接口具备完整 Type Hints，无循环依赖 | `src/**`、`configs/**`；`scripts/check_phase1.py`；`mypy --strict` | ✅ 19 模块、86 个可调用对象全注解；20 条导入边无环；mypy strict 0 错误 |
+| 3 | 最终目录树 | 本文 §2 | ✅ |
+| 4 | 双管线 Mermaid 时序图（含 PTS 同步与信令） | 本文 §5、§6、§8、§11 | ✅ |
+| 5 | `BaseA2FEngine` / `BaseRenderer` / `SessionContext` 完整签名 | [engine/base.py](../src/engine/base.py)、[pipeline/base.py](../src/pipeline/base.py)、[core/session.py](../src/core/session.py) | ✅ |
+| 6 | 打断（reset）清队列方案 | 本文 §11、[core/queues.py](../src/core/queues.py) 的 reset 规则 | ✅ |
+
+自测命令与结果：
+
+```text
+python scripts/check_phase1.py   -> PHASE 1 CHECKS PASSED
+pytest                            -> 22 passed
+mypy                              -> Success: no issues found in 19 source files
+```
+
+---
+
+## 15. 阶段 1 未覆盖的内容（按计划留给后续阶段）
+
+- 阶段 2：`MockA2FEngine` 实现、音频分块/环形缓冲、`/ws/audio` 服务、单元测试与压测脚本、`/health` `/metrics` 的实际返回。
+- 阶段 3：`/workbench`、`/tv`、Three.js 前端、aiortc 信令与浏览器中继。
+- 阶段 4：无头渲染器实现、音画合流、端到端推流脚本与资源泄漏验证。
+- 阶段 5：`RealA2FEngine`、AutoDL 环境自检与安装脚本、README/REVIEW 文档完善。
+
+所有 `TODO(VERIFY_ON_CLOUD)` 将在相应实现落地时加入代码，并在 [REVIEW_NOTES.md](../REVIEW_NOTES.md) 中维护“文件:行号 + 核对项”索引。

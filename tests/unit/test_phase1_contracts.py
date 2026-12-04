@@ -1,0 +1,370 @@
+"""Phase 1 contract tests: data models, packet invariants and session reset."""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from configs.arkit import (
+    ARKIT_BLENDSHAPE_COUNT,
+    ARKIT_BLENDSHAPE_NAMES,
+    ARKIT_BLENDSHAPE_SET,
+)
+from src.core.media import AudioPacket, VideoPacket
+from src.core.session import SessionContext, SessionStats
+from src.engine.base import BaseA2FEngine
+from src.pipeline.base import BaseRenderer, BaseStreamPublisher, HeadlessMediaPipeline, RenderFrame
+from src.rtc.base import MediaChannel
+from src.schemas.protocol import (
+    CONTROL_COMMAND_ADAPTER,
+    SIGNALING_COMMAND_ADAPTER,
+    BlendshapeFrame,
+    ChannelState,
+    ControlCommand,
+    ErrorCode,
+    ResetAck,
+    ServerError,
+    SessionStarted,
+    SignalingAnswer,
+    SignalingHello,
+    SignalingOffer,
+    SignalingWelcome,
+    StartCommand,
+)
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _weights(value: float = 0.0) -> dict[str, float]:
+    return {name: value for name in ARKIT_BLENDSHAPE_NAMES}
+
+
+def test_arkit_contract_is_exactly_52_unique_targets() -> None:
+    assert ARKIT_BLENDSHAPE_COUNT == 52
+    assert len(ARKIT_BLENDSHAPE_SET) == 52
+    assert len(set(ARKIT_BLENDSHAPE_NAMES)) == 52
+    assert {"jawOpen", "eyeBlinkLeft", "mouthSmileRight", "tongueOut"}.issubset(
+        ARKIT_BLENDSHAPE_SET
+    )
+
+
+def test_start_command_defaults_and_render_modes() -> None:
+    command = StartCommand.model_validate(
+        {"type": "start", "session_id": "session-1"}
+    )
+    assert command.sample_rate == 16000
+    assert command.channels == 1
+    assert command.render_mode == "none"
+    assert command.publish_channel is None
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "../../etc/passwd",
+        "..\\..\\windows\\system32\\evil.glb",
+        "/absolute/model.glb",
+        "C:\\models\\model.glb",
+        "not-a-glb.bin",
+        "",
+    ],
+)
+def test_start_command_rejects_unsafe_model_ids(model_id: str) -> None:
+    with pytest.raises(Exception):
+        StartCommand.model_validate(
+            {"type": "start", "session_id": "s1", "model_id": model_id}
+        )
+
+
+def test_start_command_accepts_sandboxed_glb_ids() -> None:
+    command = StartCommand.model_validate(
+        {
+            "type": "start",
+            "session_id": "s1",
+            "model_id": "demo/arkit_demo.glb",
+            "render_mode": "headless",
+            "publish_channel": "channel-1",
+            "emotion_params": {"smile": 0.4},
+        }
+    )
+    assert command.model_id == "demo/arkit_demo.glb"
+    assert command.render_mode == "headless"
+    assert command.publish_channel == "channel-1"
+
+
+def test_start_command_rejects_bad_sample_rate_and_emotions() -> None:
+    with pytest.raises(Exception):
+        StartCommand.model_validate(
+            {"type": "start", "session_id": "s1", "sample_rate": 12345}
+        )
+    with pytest.raises(Exception):
+        StartCommand.model_validate(
+            {"type": "start", "session_id": "s1", "emotion_params": {"smile": 2.0}}
+        )
+
+
+def test_blendshape_frame_requires_the_full_arkit_set() -> None:
+    frame = BlendshapeFrame(
+        session_id="s1", seq=7, pts_ms=7 * 1000 / 60, fps=60, weights=_weights()
+    )
+    assert list(frame.weights) == list(ARKIT_BLENDSHAPE_NAMES)
+    payload = frame.model_dump()
+    assert payload["type"] == "blendshape"
+    assert payload["encoding"] == "json"
+    assert payload["epoch"] == 0
+
+    with pytest.raises(Exception):
+        BlendshapeFrame(
+            session_id="s1", seq=0, pts_ms=0.0, fps=60, weights={"jawOpen": 1.0}
+        )
+    extra = _weights()
+    extra["notAnArkitTarget"] = 1.0
+    with pytest.raises(Exception):
+        BlendshapeFrame(session_id="s1", seq=0, pts_ms=0.0, fps=60, weights=extra)
+
+
+def test_blendshape_frame_clamps_weights() -> None:
+    weights = _weights()
+    weights["jawOpen"] = 3.5
+    weights["eyeBlinkLeft"] = -2.0
+    frame = BlendshapeFrame(
+        session_id="s1", seq=0, pts_ms=0.0, fps=60, weights=weights
+    )
+    assert frame.weights["jawOpen"] == 1.0
+    assert frame.weights["eyeBlinkLeft"] == 0.0
+
+
+def test_control_command_union_dispatches_on_type() -> None:
+    reset = CONTROL_COMMAND_ADAPTER.validate_python({"type": "reset"})
+    end = CONTROL_COMMAND_ADAPTER.validate_python({"type": "end"})
+    start = CONTROL_COMMAND_ADAPTER.validate_python(
+        {"type": "start", "session_id": "s1"}
+    )
+    assert isinstance(start, StartCommand)
+    assert reset.type == "reset"
+    assert end.type == "end"
+    assert ControlCommand is not None
+
+
+def test_signaling_models_roundtrip() -> None:
+    hello = SIGNALING_COMMAND_ADAPTER.validate_python(
+        {"type": "hello", "role": "subscriber", "channel": "tv-1"}
+    )
+    offer = SIGNALING_COMMAND_ADAPTER.validate_python(
+        {
+            "type": "offer",
+            "sdp": "v=0\r\n",
+            "role": "publisher",
+            "channel": "tv-1",
+        }
+    )
+    ice = SIGNALING_COMMAND_ADAPTER.validate_python(
+        {"type": "ice", "candidate": {"candidate": "candidate:1 1 udp 1 127.0.0.1 9000 typ host"}}
+    )
+    assert isinstance(hello, SignalingHello)
+    assert isinstance(offer, SignalingOffer)
+    answer = SignalingAnswer(sdp="v=0", role="publisher", channel="tv-1")
+    welcome = SignalingWelcome(
+        role="subscriber", channel="tv-1", server_time_ms=1.0
+    )
+    assert answer.type == "answer"
+    assert welcome.protocol_version == 1
+    assert ice.type == "ice"
+
+
+def test_downstream_session_messages() -> None:
+    started = SessionStarted(
+        session_id="s1",
+        channel="s1",
+        fps=60,
+        sample_rate=16000,
+        channels=1,
+        render_mode="headless",
+        engine_type="mock",
+        arkit_count=52,
+        server_time_ms=0.0,
+    )
+    ack = ResetAck(session_id="s1", epoch=1, server_time_ms=0.0)
+    error = ServerError(code=ErrorCode.OFFER_FAILED, message="nope")
+    channel = ChannelState(
+        channel="s1",
+        kind="headless",
+        publisher_online=True,
+        subscribers=0,
+        video_ready=False,
+        audio_ready=False,
+    )
+    assert started.type == "started"
+    assert ack.epoch == 1
+    assert error.code is ErrorCode.OFFER_FAILED
+    assert channel.kind == "headless"
+
+
+def test_media_packets_validate_shape() -> None:
+    packet = VideoPacket(width=2, height=2, rgb=b"\x00" * 12, pts_ms=0.0)
+    assert packet.size_bytes == 12
+    with pytest.raises(ValueError):
+        VideoPacket(width=2, height=2, rgb=b"\x00" * 11, pts_ms=0.0)
+
+    audio = AudioPacket(pcm=b"\x00\x00" * 960, sample_rate=48000, pts_ms=20.0)
+    assert audio.channels == 1
+    assert audio.frame_count == 960
+    assert audio.duration_ms == pytest.approx(20.0)
+
+    stereo = AudioPacket(pcm=b"\x00\x00" * 1920, sample_rate=48000, pts_ms=0.0, channels=2)
+    assert stereo.frame_count == 960
+    assert stereo.duration_ms == pytest.approx(20.0)
+
+    with pytest.raises(ValueError):
+        AudioPacket(pcm=b"\x00", sample_rate=48000, pts_ms=0.0)
+    with pytest.raises(ValueError):
+        AudioPacket(pcm=b"\x00\x00" * 4, sample_rate=48000, pts_ms=0.0, channels=3)
+
+
+def test_render_frame_validate_shape() -> None:
+    frame = RenderFrame(width=2, height=2, rgb=b"\x00" * 12, pts_ms=16.0)
+    assert frame.pts_ms == 16.0
+    with pytest.raises(ValueError):
+        RenderFrame(width=4, height=4, rgb=b"\x00" * 12, pts_ms=0.0)
+
+
+def test_abstract_interface_surface() -> None:
+    assert BaseA2FEngine.__abstractmethods__ == {
+        "fps",
+        "analysis_sample_rate",
+        "start",
+        "feed_audio",
+        "end_stream",
+        "read_frame",
+        "reset",
+        "aclose",
+        "stats",
+    }
+    assert BaseRenderer.__abstractmethods__ == {
+        "width",
+        "height",
+        "fps",
+        "render",
+        "aclose",
+        "stats",
+    }
+    assert BaseStreamPublisher.__abstractmethods__ == {
+        "has_subscribers",
+        "start",
+        "push_video",
+        "push_audio",
+        "aclose",
+        "stats",
+    }
+    assert "reset_media" in MediaChannel.__abstractmethods__
+    protocol_attrs = set(HeadlessMediaPipeline.__protocol_attrs__)
+    assert {
+        "start",
+        "update_weights",
+        "push_audio",
+        "reset",
+        "aclose",
+        "stats",
+    }.issubset(protocol_attrs)
+
+
+def test_session_stats_ttff() -> None:
+    stats = SessionStats(started_at=10.0)
+    ttff = stats.record_frame(seq=0, now=10.123)
+    assert ttff == pytest.approx(123.0)
+    stats.record_audio(640, 1)
+    assert stats.audio_bytes_in == 640
+    assert stats.audio_chunks_in == 1
+    assert stats.snapshot()["last_seq"] == 0
+
+
+class _FakeEngine:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def reset(self) -> None:
+        self.calls.append("engine.reset")
+
+    async def aclose(self) -> None:
+        self.calls.append("engine.aclose")
+
+
+class _FakeHeadless:
+    def __init__(self, engine: _FakeEngine) -> None:
+        self.calls = engine.calls
+
+    async def start(self) -> None:
+        self.calls.append("headless.start")
+
+    def update_weights(self, weights: Any, pts_ms: float) -> None:
+        pass
+
+    async def push_audio(self, pcm: bytes, sample_rate: int, channels: int) -> None:
+        pass
+
+    async def reset(self) -> None:
+        self.calls.append("headless.reset")
+
+    async def aclose(self) -> None:
+        self.calls.append("headless.aclose")
+
+    def stats(self) -> dict[str, Any]:
+        return {"type": "fake"}
+
+
+def test_session_reset_contract_order_and_epoch() -> None:
+    engine = _FakeEngine()
+    headless = _FakeHeadless(engine)
+    session = SessionContext(
+        session_id="s1",
+        channel="c1",
+        sample_rate=16000,
+        channels=1,
+        render_mode="headless",
+        engine=cast(BaseA2FEngine, engine),
+        headless=cast(HeadlessMediaPipeline, headless),
+    )
+    result = asyncio.run(session.reset())
+    assert result.epoch == 1
+    assert session.epoch == 1
+    assert result.engine_reset is True
+    assert result.media_cleared is True
+    assert result.elapsed_ms >= 0.0
+    assert engine.calls == ["headless.reset", "engine.reset"]
+    assert session.stats.resets == 1
+
+
+def test_session_aclose_is_idempotent() -> None:
+    engine = _FakeEngine()
+    headless = _FakeHeadless(engine)
+    session = SessionContext(
+        session_id="s1",
+        channel="c1",
+        sample_rate=16000,
+        channels=1,
+        render_mode="headless",
+        engine=cast(BaseA2FEngine, engine),
+        headless=cast(HeadlessMediaPipeline, headless),
+    )
+    asyncio.run(session.aclose())
+    asyncio.run(session.aclose())
+    assert engine.calls == ["headless.aclose", "engine.aclose"]
+    assert session.released is True
+    assert session.stats.ended is True
+
+
+def test_phase1_self_check_passes() -> None:
+    completed = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "check_phase1.py")],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "PHASE 1 CHECKS PASSED" in completed.stdout

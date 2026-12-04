@@ -1,0 +1,16 @@
+# Runtime base dependencies.
+#
+# Phase 1 (contracts) only imports pydantic / pydantic-settings. The HTTP,
+# audio and WebRTC packages below are required from phase 2/3 onwards; they are
+# pinned here so the local, CI and AutoDL environments stay aligned.
+
+pydantic>=2.9,<3
+pydantic-settings>=2.5,<3
+
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+
+numpy>=1.26
+pillow>=10.4
+aiortc>=1.10
+websockets>=13.0

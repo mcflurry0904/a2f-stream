@@ -1,0 +1,148 @@
+"""Application settings loaded from environment variables / .env files.
+
+Nothing in the codebase may hard-code ports, paths, device ids or timeouts --
+add a field here instead.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT: Path = Path(__file__).resolve().parents[1]
+
+_SUPPORTED_SAMPLE_RATES: frozenset[int] = frozenset(
+    {8000, 16000, 22050, 24000, 32000, 44100, 48000}
+)
+
+
+def _default_data_dir() -> Path:
+    """Prefer the AutoDL large data disk, fall back to a local folder."""
+    autodl_root = Path("/root/autodl-tmp")
+    if autodl_root.is_dir():
+        return autodl_root / "a2f-stream"
+    return PROJECT_ROOT / ".local_data"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=(".env",),
+        env_file_encoding="utf-8",
+        env_ignore_empty=True,
+        extra="ignore",
+    )
+
+    # --- service -----------------------------------------------------------
+    app_name: str = "a2f-stream"
+    app_version: str = "0.1.0"
+    host: str = "0.0.0.0"
+    port: int = Field(default=6006, ge=1, le=65535)
+    log_level: str = "info"
+    reload: bool = False
+
+    # --- storage -----------------------------------------------------------
+    data_dir: Path = Field(default_factory=_default_data_dir)
+    model_search_paths: str = ""
+
+    # --- engine ------------------------------------------------------------
+    engine_type: Literal["mock", "real"] = "mock"
+    engine_fps: int = Field(default=60, ge=1, le=240)
+    engine_max_queue_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+    mock_infer_latency_ms: float = Field(default=5.0, ge=0.0, le=2000.0)
+    mock_blink_interval_s: float = Field(default=4.0, ge=0.5, le=60.0)
+    mock_jaw_gain: float = Field(default=7.0, ge=0.5, le=40.0)
+    mock_tail_padding_ms: int = Field(default=300, ge=0, le=5000)
+    real_engine_module: str = "TODO_VERIFY_ON_CLOUD.a2f"
+    real_engine_factory: str = "create_backend"
+
+    # --- audio -------------------------------------------------------------
+    default_sample_rate: int = 16000
+    default_channels: int = 1
+    audio_chunk_ms: int = Field(default=20, ge=5, le=100)
+    ws_max_message_bytes: int = Field(default=1 << 20, ge=1024)
+    ws_start_timeout_s: float = Field(default=10.0, gt=0.0, le=120.0)
+    ws_end_flush_timeout_s: float = Field(default=3.0, gt=0.0, le=30.0)
+    audio_chunk_offload_samples: int = Field(default=4096, ge=0)
+    audio_resample_offload_samples: int = Field(default=4096, ge=0)
+
+    # --- sessions ----------------------------------------------------------
+    max_sessions: int = Field(default=32, ge=1, le=1024)
+    session_idle_timeout_s: float = Field(default=120.0, ge=1.0)
+    max_subscribers_per_channel: int = Field(default=16, ge=1, le=256)
+
+    # --- headless renderer -------------------------------------------------
+    render_width: int = Field(default=640, ge=64, le=1920)
+    render_height: int = Field(default=480, ge=64, le=1080)
+    render_fps: int = Field(default=30, ge=1, le=120)
+    render_when_idle: bool = False
+
+    # --- webrtc ------------------------------------------------------------
+    ice_servers: str = ""
+    ice_gather_timeout_s: float = Field(default=5.0, gt=0.0)
+    rtc_video_queue_size: int = Field(default=8, ge=1, le=240)
+    rtc_audio_queue_size: int = Field(default=32, ge=1, le=480)
+    rtc_relay_audio_rate: int = Field(default=48000, ge=8000)
+
+    # --- misc --------------------------------------------------------------
+    metrics_enable_prometheus: bool = True
+    allow_absolute_model_paths: bool = False
+
+    @field_validator("data_dir", mode="before")
+    @classmethod
+    def _expand_data_dir(cls, value: object) -> object:
+        if isinstance(value, str) and value:
+            return Path(os.path.expanduser(value))
+        return value
+
+    @model_validator(mode="after")
+    def _validate_audio(self) -> "Settings":
+        if self.default_sample_rate not in _SUPPORTED_SAMPLE_RATES:
+            raise ValueError(f"unsupported default_sample_rate: {self.default_sample_rate}")
+        if self.default_channels not in (1, 2):
+            raise ValueError("default_channels must be 1 or 2")
+        if self.default_sample_rate * self.audio_chunk_ms // 1000 <= 0:
+            raise ValueError("audio chunk is shorter than one sample")
+        return self
+
+    # --- derived helpers ---------------------------------------------------
+    @property
+    def model_roots(self) -> tuple[Path, ...]:
+        """Directories that ``model_id`` values may resolve inside."""
+        roots: list[Path] = [PROJECT_ROOT / "assets" / "models", self.data_dir / "models"]
+        raw_paths = self.model_search_paths.replace(";", os.pathsep)
+        for raw in raw_paths.split(os.pathsep):
+            raw = raw.strip()
+            if raw:
+                roots.append(Path(os.path.expanduser(raw)))
+        seen: set[Path] = set()
+        unique: list[Path] = []
+        for root in roots:
+            resolved = root.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                unique.append(resolved)
+        return tuple(unique)
+
+    @property
+    def ice_server_list(self) -> tuple[str, ...]:
+        return tuple(item.strip() for item in self.ice_servers.split(",") if item.strip())
+
+    def ensure_directories(self) -> None:
+        for directory in (self.data_dir, self.data_dir / "logs", self.data_dir / "models"):
+            directory.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def is_windows(self) -> bool:
+        return sys.platform.startswith("win")
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Process-wide cached settings; tests construct ``Settings(...)`` directly."""
+    return Settings()

@@ -1,0 +1,13 @@
+# AutoDL (Ubuntu + NVIDIA GPU) only. Never install this file on a CPU-only
+# machine: the mock engine must stay importable without CUDA/TensorRT.
+-r requirements-base.txt
+
+# TODO(VERIFY_ON_CLOUD): pin the TensorRT version that ships with the AutoDL
+# image (SPEC targets >= 10.13) and verify wheel availability for the image.
+tensorrt>=10.13,<11
+
+# TODO(VERIFY_ON_CLOUD): install the NVIDIA Audio2Face-3D runtime and its
+# adapter package, then point REAL_ENGINE_MODULE / REAL_ENGINE_FACTORY at the
+# thin adapter that implements src.engine.base.BaseA2FEngine.
+# The SDK is distributed through NVIDIA NGC, not PyPI; record the exact wheel
+# or container tag used on AutoDL in REVIEW_NOTES.md.
