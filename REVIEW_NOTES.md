@@ -474,12 +474,12 @@ tv       : body=rgb(255,255,255) badge=rgba(255,255,255,0.88) controls=rgb(255,2
 
 | # | 文件:行号 | 核对项 |
 |---|---|---|
-| 1 | [src/engine/real.py:77](../src/engine/real.py#L77) | `BackendConfig` 字段是否覆盖真实 SDK 所需（网络权重目录布局、execution context/stream 选项、precision 开关），多余的项要删掉 |
-| 2 | [src/engine/real.py:108](../src/engine/real.py#L108) | 适配器背后 `infer` 的真实调用序列（输入张量布局/dtype、流式状态句柄、输出 blendshape 顺序与单位） |
-| 3 | [src/engine/real.py:358](../src/engine/real.py#L358) | `tensorrt` wheel 与镜像 CUDA runtime 的配对（cu12x），以及该镜像是否需要把 CUDA 库加到 `LD_LIBRARY_PATH` |
-| 4 | [src/engine/real.py:410](../src/engine/real.py#L410) | 适配器需用 `trt.Runtime.deserialize_cuda_engine` 读取 `config.engine_cache_path`，文件缺失/版本不符时重建并落盘 |
-| 5 | [src/engine/real.py:449](../src/engine/real.py#L449) | A2F-3D plan 在目标卡上需要多少 warmup 帧才能稳定延迟（TRT 惰性 kernel 选择） |
-| 6 | [src/engine/real.py:469](../src/engine/real.py#L469) | 流式契约：`prepared` 是否需要 `(1,N)`/`(N,1)`、输入是 float32 `[-1,1]` 还是 int16、帧间状态如何推进、`pts_ms` 是否参与推理 |
+| 1 | [src/engine/real.py:78](../src/engine/real.py#L78) | `BackendConfig` 字段是否覆盖真实 SDK 所需（网络权重目录布局、execution context/stream 选项、precision 开关），多余的项要删掉 |
+| 2 | [src/engine/real.py:109](../src/engine/real.py#L109) | 适配器背后 `infer` 的真实调用序列（输入张量布局/dtype、流式状态句柄、输出 blendshape 顺序与单位） |
+| 3 | [src/engine/real.py:384](../src/engine/real.py#L384) | `tensorrt` wheel 与镜像 CUDA runtime 的配对（cu12x），以及该镜像是否需要把 CUDA 库加到 `LD_LIBRARY_PATH` |
+| 4 | [src/engine/real.py:439](../src/engine/real.py#L439) | 适配器需用 `trt.Runtime.deserialize_cuda_engine` 读取 `config.engine_cache_path`，文件缺失/版本不符时重建并落盘 |
+| 5 | [src/engine/real.py:478](../src/engine/real.py#L478) | A2F-3D plan 在目标卡上需要多少 warmup 帧才能稳定延迟（TRT 惰性 kernel 选择） |
+| 6 | [src/engine/real.py:498](../src/engine/real.py#L498) | 流式契约：`prepared` 是否需要 `(1,N)`/`(N,1)`、输入是 float32 `[-1,1]` 还是 int16、帧间状态如何推进、`pts_ms` 是否参与推理 |
 | 7 | [src/rtc/hub.py:352](../src/rtc/hub.py#L352) | AutoDL 出口/NAT 拓扑与可用的 TURN（或 WHIP 网关）；仅 host candidate 只适用于本机/内网 |
 | 8 | [requirements-autodl.txt:11](../requirements-autodl.txt#L11) | 与镜像匹配的 `tensorrt` wheel（cu124/cu126/cu128）固定方式，装完重跑自检 |
 | 9 | [requirements-autodl.txt:25](../requirements-autodl.txt#L25) | NGC 运行时/权重的确切 tag、权重目录布局与 `.engine` 缓存目录记录 |
@@ -491,7 +491,7 @@ tv       : body=rgb(255,255,255) badge=rgba(255,255,255,0.88) controls=rgb(255,2
 | 命令 | 结果 |
 |---|---|
 | `python scripts/check_phase1.py` | 8 项 PASS（36 模块；142 导入边 / 140 运行时边无环；0 分层违规；87 个文本文件 UTF-8/LF；**mock engine isolation PASS**） |
-| `pytest`（全量） | **160 passed**（阶段 4 的 146 + `test_engine_real.py` 14 条） |
+| `pytest`（全量） | **162 passed**（阶段 4 的 146 + `test_engine_real.py` 16 条） |
 | `mypy`（strict + pydantic 插件） | `Success: no issues found in 40 source files` |
 | `python scripts/check_autodl_env.py`（本机 GTX 1660 SUPER / 无 TRT） | 8 项检查：driver/CUDA/Playwright PASS，TensorRT FAIL（预期），GPU 6 GB WARN，data dir WARN（非 AutoDL 数据盘），adapter 占位 WARN；`RESULT: FAIL`、exit 1 —— 纯 CPU 机器**不崩且结论可读** |
 | `bash -n scripts/setup_autodl.sh` | 语法检查通过（GNU bash 5.3） |
@@ -499,7 +499,7 @@ tv       : body=rgb(255,255,255) badge=rgba(255,255,255,0.88) controls=rgb(255,2
 | `python tests/test_rtc_loopback.py` | 8/8 PASS（阶段 3 回归） |
 | `python tests/test_headless_pipeline.py` | 16/16 PASS（阶段 4 回归，browser 后端） |
 
-`test_engine_real.py` 覆盖：版本比较、SM 推导、SM 缓存命名（含非法字符清洗与未知架构禁用）、`nvidia-smi` 解析、weights 归一化、四种降级路径（缺 TRT / TRT 过旧 / 适配器模块缺失 / 适配器接口不全）、适配器跑通（warmup + 推理 + reset + close + 缓存路径 + SM 覆盖 + 有界上下文窗口），以及**子进程验证 `ENGINE_TYPE=mock` 不导入任何 GPU 模块与 `src.engine.real`**。
+`test_engine_real.py`（16 条）覆盖：版本比较、SM 推导、SM 缓存命名（含非法字符清洗与未知架构禁用）、`nvidia-smi` 解析、weights 归一化、四种降级路径（缺 TRT / TRT 过旧 / 适配器模块缺失 / 适配器接口不全）、适配器跑通（warmup + 推理 + reset + close + 缓存路径 + SM 覆盖 + 有界上下文窗口），以及**子进程验证 `ENGINE_TYPE=mock` 不导入任何 GPU 模块与 `src.engine.real`**。
 
 ### 13.5 SPEC 阶段 5 验收对照
 
@@ -507,7 +507,7 @@ tv       : body=rgb(255,255,255) badge=rgba(255,255,255,0.88) controls=rgb(255,2
 |---|---|---|
 | `ENGINE_TYPE=mock` 在无 GPU 环境完全不加载 TensorRT/CUDA，无 `ImportError` | `check_phase1.py` 的 mock engine isolation PASS；`test_mock_engine_never_imports_gpu_modules_or_real_engine` 子进程断言 GPU 模块列表为空且 `src.engine.real` 未导入 | ✅ |
 | `REVIEW_NOTES.md` 完整列出所有 `TODO(VERIFY_ON_CLOUD)` 位置及核对项 | §13.3 表格（9 项，文件 + 行号 + 核对项） | ✅ |
-| 全量 `pytest` 通过 | 160 passed | ✅ |
+| 全量 `pytest` 通过 | 162 passed | ✅ |
 
 ### 13.6 最终架构权衡（全项目）
 
@@ -519,3 +519,14 @@ tv       : body=rgb(255,255,255) badge=rgba(255,255,255,0.88) controls=rgb(255,2
 6. **第三方边界用适配器隔离**：Audio2Face-3D 走 `RealtimeA2FBackend`，TensorRT 走 `_import_tensorrt()`，渲染器走 `BaseRenderer`（browser/mock/offscreen 三实现）。未知 API 一律 `TODO(VERIFY_ON_CLOUD)`，可测的数据转换与错误处理全部本地实现。
 7. **可回归的工程卫生**：`check_phase1.py` 守分层/无环/注解/编码/GPU 隔离；三个验收脚本覆盖两条管线的真实链路；`tests/process_utils.py` 按进程树启停并校验残留，避免验收本身污染机器。
 8. **已知残留风险**：无头渲染依赖 CDN 上的 Three.js（SPEC 要求免构建，离线可改 importpath 到 `web/vendor/`）；单会话一个 Chromium 进程，多路 headless 并发需要按显存/CPU 规划；`RENDER_BACKEND=offscreen` 仍为可选优化项，尚未实现。
+### 13.7 结项前的 2 处细节修正（复审 #5）
+
+| # | 文件 | 修正 |
+|---|---|---|
+| 1 | [src/engine/real.py](../src/engine/real.py) | `REAL_ENGINE_MODEL_PATH` 之前**从未被读取**：`_load_backend()` / `_instantiate_backend()` 用的是 `request.model_path`（那是渲染用的 3D 人物 `.glb`，`/workbench` 模式下还是 `None`）。现改为经由 `_a2f_weights_path()` 读取 `settings.real_engine_model_path`（非空时 `Path(expanduser(...))`），同时用于 `BackendConfig.model_path` 与 `engine_cache_path()` 的命名，A2F-3D 神经网络权重与角色 `.glb` 彻底分离；为空时打一条 warning 并回退到适配器自带权重（缓存名回退 `a2f_*`），`stats()["real"]` 新增 `weights` 字段便于核对 |
+| 2 | [scripts/check_autodl_env.py](../scripts/check_autodl_env.py) | `check_cuda()` 原来嵌在 `if "driver" not in skipped` 里，导致 `--skip cuda` 无效；现拆成独立的 `if "cuda" not in skipped:`，与 `--help` 说明一致 |
+
+新增单测（`tests/unit/test_engine_real.py`，共 16 条）：
+
+- `test_real_engine_model_path_reaches_the_backend_and_cache_name`：`REAL_ENGINE_MODEL_PATH=<...>/audio2face_v3.network` + `request.model_path=<...>/a2f_v3.glb` 时，断言 `backend.config.model_path == weights`、`engine_cache_path` 文件名为 `audio2face_v3_fp16_sm89.engine` 且**不含** `a2f_v3`，`stats()["real"]["weights"]` 同步。
+- `test_empty_real_engine_model_path_falls_back_to_adapter_default`：为空时 `BackendConfig.model_path is None`、缓存名回退 `a2f_fp16_sm89.engine`，绝不从 `.glb` 推导。

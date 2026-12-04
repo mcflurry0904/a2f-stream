@@ -241,6 +241,7 @@ def run_checks(settings: Settings, skip: Iterable[str] = ()) -> list[CheckResult
     ]
     if "driver" not in skipped:
         results.append(check_driver(settings.autodl_min_cuda))
+    if "cuda" not in skipped:
         results.append(check_cuda(settings.autodl_min_cuda))
     if "tensorrt" not in skipped:
         results.append(check_tensorrt(settings.real_engine_min_tensorrt))

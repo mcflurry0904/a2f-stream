@@ -386,6 +386,96 @@ def test_create_engine_returns_the_real_engine(tmp_path: Path) -> None:
         executor.shutdown(wait=False)
 
 
+def test_real_engine_model_path_reaches_the_backend_and_cache_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``REAL_ENGINE_MODEL_PATH`` (A2F weights) drives BackendConfig + cache name.
+
+    ``request.model_path`` is the 3D avatar ``.glb`` and must NOT leak into the
+    neural-network weights path or the TensorRT cache file name.
+    """
+    backend = install_adapter(monkeypatch)
+    fake_tensorrt(monkeypatch)
+    monkeypatch.setattr(
+        real_mod,
+        "query_gpu_info",
+        lambda device=0, runner=None: GpuInfo(
+            index=0,
+            name="fake 4090",
+            sm_arch="sm89",
+            compute_capability="8.9",
+            total_memory_mb=24564,
+        ),
+    )
+    weights = tmp_path / "a2f_weights" / "audio2face_v3.network"
+    weights.parent.mkdir(parents=True, exist_ok=True)
+    weights.write_bytes(b"network")
+    executor = MediaExecutor(1)
+    engine = RealA2FEngine(
+        real_settings(tmp_path, real_engine_model_path=str(weights)), executor
+    )
+
+    async def scenario() -> dict[str, Any]:
+        await engine.start(build_request(tmp_path))  # request.model_path = a2f_v3.glb
+        stats = engine.stats()["real"]
+        await engine.aclose()
+        return stats
+
+    try:
+        stats = run(scenario())
+    finally:
+        executor.shutdown(wait=False)
+
+    # The adapter receives the A2F weights path, not the character .glb.
+    assert backend.config.model_path == str(weights)
+    assert backend.config.model_path.endswith("audio2face_v3.network")
+    # The TensorRT cache file is named after the weights, never the avatar mesh.
+    assert backend.config.engine_cache_path is not None
+    cache_name = Path(backend.config.engine_cache_path).name
+    assert cache_name == "audio2face_v3_fp16_sm89.engine"
+    assert "a2f_v3" not in cache_name
+    assert stats["weights"] == str(weights)
+    assert Path(str(stats["engine_cache"])).name == cache_name
+
+
+def test_empty_real_engine_model_path_falls_back_to_adapter_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without ``REAL_ENGINE_MODEL_PATH`` neither path may come from the ``.glb``."""
+    backend = install_adapter(monkeypatch)
+    fake_tensorrt(monkeypatch)
+    monkeypatch.setattr(
+        real_mod,
+        "query_gpu_info",
+        lambda device=0, runner=None: GpuInfo(
+            index=0,
+            name="fake 4090",
+            sm_arch="sm89",
+            compute_capability="8.9",
+            total_memory_mb=24564,
+        ),
+    )
+    executor = MediaExecutor(1)
+    engine = RealA2FEngine(
+        real_settings(tmp_path, real_engine_model_path=""), executor
+    )
+
+    async def scenario() -> dict[str, Any]:
+        await engine.start(build_request(tmp_path))
+        stats = engine.stats()["real"]
+        await engine.aclose()
+        return stats
+
+    try:
+        stats = run(scenario())
+    finally:
+        executor.shutdown(wait=False)
+
+    assert backend.config.model_path is None
+    assert stats["weights"] is None
+    assert Path(str(stats["engine_cache"])).name == "a2f_fp16_sm89.engine"
+
+
 # ---------------------------------------------------------------------------
 # mock isolation (AGENT.md red line)
 # ---------------------------------------------------------------------------

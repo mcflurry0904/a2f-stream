@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     real_engine_module: str = "TODO_VERIFY_ON_CLOUD.a2f"
     real_engine_factory: str = "create_backend"
     # Path/identifier of the NVIDIA Audio2Face-3D network weights (cloud only).
+    # This is the A2F neural network, NOT the 3D avatar `.glb` requested by the
+    # client; it also feeds the TensorRT cache file name.
     real_engine_model_path: str = ""
     real_engine_device: int = Field(default=0, ge=0, le=16)
     real_engine_precision: Literal["fp32", "fp16", "bf16"] = "fp16"

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
 import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
@@ -270,6 +271,7 @@ class RealA2FEngine(StreamingA2FEngine):
         self._latency_s = 0.0
         self._backend: RealtimeA2FBackend | None = None
         self._gpu: GpuInfo | None = None
+        self._weights_path: Path | None = None
         self._cache_path: Path | None = None
         self._tensorrt_version = ""
         self._backend_info: dict[str, Any] = {}
@@ -321,9 +323,16 @@ class RealA2FEngine(StreamingA2FEngine):
         cache_dir.mkdir(parents=True, exist_ok=True)
         self._gpu = query_gpu_info(self.settings.real_engine_device)
         sm_arch = self._resolve_sm_arch(self._gpu)
+        self._weights_path = self._a2f_weights_path()
+        if self._weights_path is None:
+            logger.warning(
+                "REAL_ENGINE_MODEL_PATH is empty: the adapter must resolve the "
+                "Audio2Face-3D network weights itself, and the TensorRT cache name "
+                "falls back to 'a2f'."
+            )
         self._cache_path = engine_cache_path(
             cache_dir,
-            request.model_path,
+            self._weights_path,
             sm_arch,
             self.settings.real_engine_precision,
         )
@@ -333,25 +342,42 @@ class RealA2FEngine(StreamingA2FEngine):
                 "TensorRT caching is disabled. Set REAL_ENGINE_SM_ARCH to enable it."
             )
 
-        backend = self._instantiate_backend(request, sm_arch)
+        backend = self._instantiate_backend(request, sm_arch, self._weights_path)
         self._backend_info = dict(backend.info)
         declared = self._resolve_sm_arch(None, self._backend_info.get("compute_capability"))
         if declared and self._cache_path is None:
             # The adapter knows the architecture even though nvidia-smi did not.
             self._cache_path = engine_cache_path(
-                cache_dir, request.model_path, declared, self.settings.real_engine_precision
+                cache_dir,
+                self._weights_path,
+                declared,
+                self.settings.real_engine_precision,
             )
             sm_arch = declared
         self._backend = backend
         logger.info(
-            "Audio2Face backend ready: module=%s device=%s precision=%s sm=%s cache=%s",
+            "Audio2Face backend ready: module=%s device=%s precision=%s sm=%s weights=%s cache=%s",
             self.settings.real_engine_module,
             self.settings.real_engine_device,
             self.settings.real_engine_precision,
             sm_arch or "unknown",
+            self._weights_path or "<adapter default>",
             self._cache_path.name if self._cache_path else "disabled",
         )
         self._warmup()
+
+    def _a2f_weights_path(self) -> Path | None:
+        """Audio2Face-3D network weights directory/file from ``REAL_ENGINE_MODEL_PATH``.
+
+        ``request.model_path`` is the *3D character* ``.glb`` consumed by the
+        renderer (and is ``None`` in workbench mode), so it must never be used
+        here: the A2F neural network weights and the avatar mesh are two
+        different assets.
+        """
+        raw = self.settings.real_engine_model_path.strip()
+        if not raw:
+            return None
+        return Path(os.path.expanduser(raw))
 
     def _check_runtime(self) -> Any:
         """Fail fast with an actionable message when the GPU stack is missing."""
@@ -376,7 +402,10 @@ class RealA2FEngine(StreamingA2FEngine):
         return tensorrt
 
     def _instantiate_backend(
-        self, request: EngineStartRequest, sm_arch: str | None
+        self,
+        request: EngineStartRequest,
+        sm_arch: str | None,
+        weights_path: Path | None,
     ) -> RealtimeA2FBackend:
         module_name = self.settings.real_engine_module.strip()
         factory_name = self.settings.real_engine_factory.strip()
@@ -401,7 +430,7 @@ class RealA2FEngine(StreamingA2FEngine):
             fps=request.fps,
             device=self.settings.real_engine_device,
             precision=self.settings.real_engine_precision,
-            model_path=str(request.model_path) if request.model_path else None,
+            model_path=str(weights_path) if weights_path is not None else None,
             engine_cache_dir=str(self.settings.trt_cache_dir),
             engine_cache_path=str(self._cache_path) if self._cache_path else None,
             sm_arch=sm_arch,
@@ -511,6 +540,7 @@ class RealA2FEngine(StreamingA2FEngine):
             "device": self.settings.real_engine_device,
             "gpu": self._gpu.as_dict() if self._gpu is not None else None,
             "engine_cache": str(self._cache_path) if self._cache_path else None,
+            "weights": str(self._weights_path) if self._weights_path else None,
             "context_window": self._context_len,
             "context_samples": int(self._context.size),
             "infer_calls": self._infer_calls,
