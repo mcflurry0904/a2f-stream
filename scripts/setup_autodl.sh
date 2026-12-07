@@ -141,9 +141,11 @@ log "done"
 cat <<EOF
 
 Next steps:
-  1. put the Audio2Face-3D adapter on PYTHONPATH and set REAL_ENGINE_MODULE / REAL_ENGINE_FACTORY
-  2. set ENGINE_TYPE=real, REAL_ENGINE_MODEL_PATH=... in .env
-  3. start the service:   python -m src.main
-  4. verify pipelines:    python tests/test_stream_client.py
+  1. download the v3.0 weights: huggingface-cli download nvidia/Audio2Face-3D-v3.0 --local-dir <data>/models/a2f-3d-v3.0
+  2. set ENGINE_TYPE=real and REAL_ENGINE_MODEL_PATH=<data>/models/a2f-3d-v3.0/network.onnx in .env
+     (REAL_ENGINE_MODULE/REAL_ENGINE_FACTORY already point at src.engine.adapters.a2f_trt)
+  3. optional: pre-build the plan  python scripts/build_a2f_trt.py
+  4. start the service:   python -m src.main
+  5. verify pipelines:    python tests/test_stream_client.py --engine real
                           python tests/test_headless_pipeline.py --url ws://127.0.0.1:6006
 EOF

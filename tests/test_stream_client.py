@@ -41,6 +41,9 @@ ROOT = Path(__file__).resolve().parents[1]
 FPS_TARGET = 60.0
 FPS_RANGE = (58.0, 62.0)
 TTFT_BUDGET_MS = 200.0
+# ENGINE_TYPE=real also pays for the one-off TensorRT plan load + kernel warmup
+# inside `start` (the mock budget is a pure event-loop scheduling check).
+TTFT_BUDGET_REAL_MS = 8000.0
 RESET_BUDGET_MS = 100.0
 SAMPLE_RATE = 16000
 CHUNK_MS = 20
@@ -67,22 +70,26 @@ def wait_health(base_url: str, timeout_s: float = 25.0) -> bool:
     return False
 
 
-def spawn_server(port: int) -> subprocess.Popen[bytes]:
+def spawn_server(port: int, engine_type: str = "mock") -> subprocess.Popen[bytes]:
     data_dir = Path(tempfile.mkdtemp(prefix="a2f-bench-"))
     env = os.environ.copy()
-    env.update(
-        {
-            "HOST": "127.0.0.1",
-            "PORT": str(port),
-            "ENGINE_TYPE": "mock",
-            "ENGINE_FPS": "60",
-            "MOCK_INFER_LATENCY_MS": "2",
-            "MOCK_TAIL_PADDING_MS": "300",
-            "LOG_LEVEL": "warning",
-            "DATA_DIR": str(data_dir),
-            "PYTHONPATH": str(ROOT),
-        }
-    )
+    overrides = {
+        "HOST": "127.0.0.1",
+        "PORT": str(port),
+        "ENGINE_TYPE": engine_type,
+        "ENGINE_FPS": "60",
+        "MOCK_INFER_LATENCY_MS": "2",
+        "MOCK_TAIL_PADDING_MS": "300",
+        "LOG_LEVEL": "warning",
+        "PYTHONPATH": str(ROOT),
+    }
+    if engine_type == "mock":
+        # Isolate the mock run from the operator's DATA_DIR (keeps caches clean).
+        overrides["DATA_DIR"] = str(data_dir)
+    else:
+        # Real engine: keep .env DATA_DIR / .engine cache / model path intact.
+        overrides.setdefault("REAL_ENGINE_WARMUP_FRAMES", "0")
+    env.update(overrides)
     return subprocess.Popen(
         [sys.executable, "-m", "src.main"],
         cwd=str(ROOT),
@@ -112,18 +119,27 @@ def stop_server(process: subprocess.Popen[bytes]) -> str:
 # media producer
 # ---------------------------------------------------------------------------
 async def push_audio(ws: Any, stop: asyncio.Event) -> int:
-    """Push 20 ms speech-like chunks in real time; returns chunks sent."""
+    """Push 20 ms speech-like chunks in real time; returns chunks sent.
+
+    A voiced carrier (180 Hz + two formants) gated by a syllable envelope gives
+    Audio2Face-3D real speech cues (a pure sine is treated as silence by the
+    diffusion model), while staying deterministic for regression runs.
+    """
     chunk_samples = SAMPLE_RATE * CHUNK_MS // 1000
     sample_cursor = 0
     deadline = time.perf_counter()
     sent = 0
     while not stop.is_set():
         indices = np.arange(chunk_samples) + sample_cursor
-        phase = (indices / SAMPLE_RATE) % 0.5
-        envelope = np.where(phase < 0.4, 0.55, 0.0)
-        chunk = (
-            np.sin(2 * np.pi * 180.0 * indices / SAMPLE_RATE) * envelope * 32767.0
-        ).astype("<i2")
+        t = indices / SAMPLE_RATE
+        phase = t % 0.5
+        envelope = np.where(phase < 0.4, 1.0, 0.0)
+        carrier = (
+            0.55 * np.sin(2 * np.pi * 180.0 * t)
+            + 0.28 * np.sin(2 * np.pi * 620.0 * t)
+            + 0.17 * np.sin(2 * np.pi * 1450.0 * t)
+        )
+        chunk = (carrier * envelope * 0.55 * 32767.0).astype("<i2")
         try:
             await ws.send(chunk.tobytes())
         except Exception:
@@ -227,7 +243,7 @@ async def measure(url: str, args: argparse.Namespace) -> dict[str, Any]:
     return result
 
 
-def evaluate(result: dict[str, Any]) -> dict[str, Any]:
+def evaluate(result: dict[str, Any], engine_type: str = "mock") -> dict[str, Any]:
     checks: dict[str, bool] = {}
     errors: list[str] = result["errors"]
     started = result.get("started") or {}
@@ -239,7 +255,7 @@ def evaluate(result: dict[str, Any]) -> dict[str, Any]:
         started.get("type") == "started"
         and started.get("fps") == 60
         and started.get("arkit_count") == 52
-        and started.get("engine_type") == "mock"
+        and started.get("engine_type") == engine_type
     )
     if not frames:
         checks["frames_received"] = False
@@ -248,7 +264,10 @@ def evaluate(result: dict[str, Any]) -> dict[str, Any]:
 
     ttft_ms = (frames[0]["t"] - result["start_sent"]) * 1000.0
     result["ttft_ms"] = ttft_ms
-    checks["ttft_within_budget"] = ttft_ms <= TTFT_BUDGET_MS
+    result["ttft_budget_ms"] = (
+        TTFT_BUDGET_REAL_MS if engine_type == "real" else TTFT_BUDGET_MS
+    )
+    checks["ttft_within_budget"] = ttft_ms <= result["ttft_budget_ms"]
 
     reset_ok = True
     reset_latency_ms: float | None = None
@@ -301,6 +320,11 @@ def evaluate(result: dict[str, Any]) -> dict[str, Any]:
     result["fps"] = fps
     result["steady_frames"] = len(steady)
     checks["fps_in_range"] = FPS_RANGE[0] <= fps <= FPS_RANGE[1]
+    result["max_jaw"] = max((frame["jaw"] for frame in frames), default=0.0)
+    if engine_type == "real":
+        # Proves the GPU model actually produced speech-driven weights (the
+        # mock engine is also checked by its own unit tests).
+        checks["blendshapes_move"] = result["max_jaw"] > 0.05
 
     max_pts_error = max(
         abs(frame["pts_ms"] - frame["seq"] * 1000.0 / FPS_TARGET) for frame in steady
@@ -350,6 +374,12 @@ def http_report(base_url: str) -> dict[str, Any]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=None, help="existing ws://.../ws/audio")
+    parser.add_argument(
+        "--engine",
+        choices=("mock", "real"),
+        default="mock",
+        help="ENGINE_TYPE for the spawned server (real = NVIDIA Audio2Face-3D)",
+    )
     parser.add_argument("--duration", type=float, default=6.0, help="stream seconds")
     parser.add_argument("--reset-after", type=float, default=2.0, help="reset at N s")
     parser.add_argument("--keep-server", action="store_true")
@@ -368,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
             server_label = "reused"
         else:
             port = free_port()
-            process = spawn_server(port)
+            process = spawn_server(port, args.engine)
             base_url = f"http://127.0.0.1:{port}"
             ws_url = f"ws://127.0.0.1:{port}/ws/audio"
             if not wait_health(base_url):
@@ -376,10 +406,10 @@ def main(argv: list[str] | None = None) -> int:
                 print("server failed to become healthy")
                 print(output)
                 return 1
-            server_label = f"spawned pid={process.pid}"
+            server_label = f"spawned pid={process.pid} engine={args.engine}"
 
         result = asyncio.run(measure(ws_url, args))
-        result = evaluate(result)
+        result = evaluate(result, args.engine)
         report = http_report(base_url)
 
         print("=== a2f-stream phase 2 stream client ===")
@@ -394,7 +424,8 @@ def main(argv: list[str] | None = None) -> int:
         audio_seconds = (chunks or 0) * CHUNK_MS / 1000.0
         print(f"audio pushed        : {audio_seconds:.2f} s ({chunks} chunks of {CHUNK_MS} ms)")
         print(f"frames received     : {len(result.get('frames') or [])}")
-        print(f"TTFT                : {result.get('ttft_ms', float('nan')):.2f} ms")
+        print(f"TTFT                : {result.get('ttft_ms', float('nan')):.2f} ms "
+              f"(budget {result.get('ttft_budget_ms', TTFT_BUDGET_MS):.0f} ms)")
         print(
             "steady FPS          : {fps:.2f}  (frames={n}, window>=0.5 s after reset)".format(
                 fps=result.get("fps", 0.0), n=result.get("steady_frames", 0)
@@ -419,6 +450,7 @@ def main(argv: list[str] | None = None) -> int:
                 "reset first frame   : seq={seq} epoch={epoch} pts_ms={pts_ms}".format(**first)
             )
         print(f"max PTS error       : {result.get('max_pts_error_ms', float('nan')):.6f} ms")
+        print(f"max jawOpen         : {result.get('max_jaw', 0.0):.3f}")
         end = result.get("end_message") or {}
         print(f"end message         : frames={end.get('frames')} reason={end.get('reason')}")
         if report.get("health") and isinstance(report["health"], dict):

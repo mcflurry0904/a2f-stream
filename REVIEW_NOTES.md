@@ -530,3 +530,100 @@ tv       : body=rgb(255,255,255) badge=rgba(255,255,255,0.88) controls=rgb(255,2
 
 - `test_real_engine_model_path_reaches_the_backend_and_cache_name`：`REAL_ENGINE_MODEL_PATH=<...>/audio2face_v3.network` + `request.model_path=<...>/a2f_v3.glb` 时，断言 `backend.config.model_path == weights`、`engine_cache_path` 文件名为 `audio2face_v3_fp16_sm89.engine` 且**不含** `a2f_v3`，`stats()["real"]["weights"]` 同步。
 - `test_empty_real_engine_model_path_falls_back_to_adapter_default`：为空时 `BackendConfig.model_path is None`、缓存名回退 `a2f_fp16_sm89.engine`，绝不从 `.glb` 推导。
+---
+
+## 14. 阶段 5 云端实测：AutoDL RTX 4090 D（2026-12-07）
+
+> 环境：AutoDL Ubuntu / RTX 4090 D（sm89，24564 MB）/ 驱动 595.71.05（CUDA 13.2）/
+> TensorRT 10.16.1.11（cu13 wheel）/ Python 3.12 venv `/root/a2f-stream/.venv`。
+
+### 14.1 权重目录与 SDK 评估
+
+`nvidia/Audio2Face-3D-v3.0`（`/root/autodl-tmp/a2f-stream/models/a2f-3d-v3.0`）实际内容：
+
+| 类别 | 文件 | 说明 |
+|---|---|---|
+| 网络 | `network.onnx`（725 MB） | 5 输入 / 2 输出扩散网络；SDK 期望的 `network.trt` **不存在**，必须自行构建 |
+| 元数据 | `model.json` / `network_info.json` / `trt_info.json` | 身份、10 维情绪、`buffer_len=16000`、`num_diffusion_steps=2`、`num_frames_left/right/center=15/15/30`、各输入 shape |
+| 几何基 | `model_data_<Actor>.npz` | 中性下颌/眼睛闭眼位移/眼扫视矩阵 |
+| ARKit 基 | `bs_skin_<Actor>.npz` + `bs_skin_config_<Actor>.json` | 52 个 ARKit 姿态 delta、`frontalMask`、`poseNames`（neutral + 52）、正则/对称/取消对参数 |
+| 舌头基 | `bs_tongue_<Actor>.npz` + config | 17 个舌头姿态（本实现只用 skin 求解 52 权重） |
+
+**SDK 结论**：`/root/autodl-tmp/Audio2Face-3D-SDK` 是 **C++/CMake only**（`libaudio2x.so`），
+没有 Python 绑定；完整构建需要 packman 依赖、CUDA 12.8/12.9 与 TensorRT 10.13+ 开发头文件，
+且上游要求 CUDA `<13.0`。本机虽有 `/usr/local/cuda-12.8`，但为了“最快跑通真实 60 FPS ARKit 52
+权重”，按任务允许的替代方案 **直接用 TensorRT 10.16 Python API 从 ONNX 构建**，并在 Python
+中复刻 SDK 的窗口推进与 blendshape 求解。
+
+### 14.2 TensorRT 计划与适配器
+
+| 项 | 结果 |
+|---|---|
+| 计划文件 | `/root/autodl-tmp/a2f-stream/trt_cache/network_fp16_sm89.engine`（377.8 MB） |
+| 构建 | `scripts/build_a2f_trt.py`，FP16，batch=1，**76 s**；`trt_info.json` 的 max batch=8 未使用（单路实时足够） |
+| 反序列化 | ~1 s；版本/架构不符时自动重建并落盘 |
+| 网络契约 | `window(1,16000)` + `identity(1,3)` + `emotion(1,30,10)` + `input_latents(2,2,1,256)` + `noise(1,3,60,88831)` → `prediction(1,60,88831)` + `output_latents(2,2,1,256)`；prediction 是相对中性网格的 **delta** |
+| 适配器 | `src/engine/adapters/a2f_trt.py`（协议实现）、`blendshape.py`（ARKit-52 求解）、`trt_engine.py`（TRT/CUDA 缓冲） |
+| 窗口推进 | 每次推理 1 s 窗口，保留中心 30 帧（offset 15），窗口前进 8000 样本（0.5 s）→ 2 次推理/秒产出 60 FPS |
+| 求解 | 复刻 SDK 的有界最小二乘：`frontalMask`、active poses、L1/L2/对称/时序正则、cancel pairs、multipliers/offsets；用批量 FISTA 替代 BVLS |
+| 情绪 | 未安装 Audio2Emotion：`emotion` 全 0（中性），`emotion_params["identity"]` 选择角色（默认 0 = Claire） |
+| 眨眼 | 扩散模型不输出眼睑（实测 `eyeBlink*=0`），适配器叠加 4 s 周期程序化眨眼（与 SDK animator 行为一致） |
+
+### 14.3 `TODO(VERIFY_ON_CLOUD)` 收敛情况
+
+| §13.3 # | 状态 | 实测结论 |
+|---|---|---|
+| 1 `BackendConfig` 字段 | ✅ | 现有字段够用：`model_path/device/precision/sm_arch/engine_cache_*` 全部被适配器使用 |
+| 2 `infer` 调用序列 | ✅ | 详见 §14.2 网络契约；`pts_ms` 不参与推理，仅用于眨眼相位 |
+| 3 TensorRT wheel / `LD_LIBRARY_PATH` | ✅ | `tensorrt` 10.16.1.11（cu13）直接可用，无需额外 `LD_LIBRARY_PATH` |
+| 4 `.engine` 反序列化/重建 | ✅ | `trt_engine.py` 读取缓存，失败自动重建并落盘 |
+| 5 warmup 帧数 | ✅ | 1 次静音推理即可（首帧 177–184 ms，之后 33 ms）；`.env` 设 `REAL_ENGINE_WARMUP_FRAMES=0`，由适配器自热身 |
+| 6 流式张量布局/dtype | ✅ | `window` float32 `[-1,1]` 1-D，`input_latents` 跨窗保持，噪声 N(0,1)，输出取中心 30 帧 |
+| 7 AutoDL NAT/TURN | ⏳ | 与推理无关，仍待按出口拓扑确认 |
+| 8 `tensorrt` wheel 固定 | ✅ | `tensorrt>=10.13,<11` 解析到 10.16.1.11；新增 `cuda-python>=12.6` |
+| 9 权重 tag/布局/缓存目录 | ✅ | `nvidia/Audio2Face-3D-v3.0` + `network.onnx`；缓存在 `DATA_DIR/trt_cache`，文件名含 sm 架构 |
+
+### 14.4 验收证据
+
+```text
+$ python scripts/check_autodl_env.py
+[PASS] platform        Linux 5.15.0-94-generic / Python 3.12.3
+[PASS] nvidia driver   595.71.05 (CUDA >= 12.8 required)
+[PASS] cuda version    13.2 (required >= 12.8)
+[PASS] tensorrt        10.16.1.11 (required >= 10.13)
+[PASS] gpu             NVIDIA GeForce RTX 4090 D sm=sm89 (8.9) vram=24564 MB
+[PASS] data dir        /root/autodl-tmp/a2f-stream free=48.9 GB
+[PASS] playwright      chromium available
+[PASS] a2f adapter     src.engine.adapters.a2f_trt.create_backend
+summary: 8 checks, 0 failed, 0 warning(s)   RESULT: PASS
+```
+
+```text
+$ python tests/test_stream_client.py --engine real
+started             : fps=60 arkit=52 engine=real channel=bench-270542
+TTFT                : 1895.50 ms (budget 8000 ms, includes TRT plan load+warmup)
+steady FPS          : 60.00  (frames=232)
+frame interval      : p50=16.53 ms  p90=17.54 ms  max=72.49 ms
+reset latency       : 2.30 ms
+reset first frame   : seq=0 epoch=1 pts_ms=0.0
+max PTS error       : 0.000000 ms
+max jawOpen         : 0.139
+RESULT: PASS  (11/11 checks, incl. blendshapes_move)
+```
+
+6 s 静音+语音仿真（直接调用适配器）的 52 维统计：每帧均值 24 个非零权重，`jawOpen`
+最高 0.239、`mouthClose/mouthFunnel/mouthSmile*` 随音节变化，`eyeBlink` 由程序化眨眼驱动；
+`infer 33 ms + solve 7.7 ms` / 每次推理，`errors=0`。单位测试与静态检查：`pytest tests/unit`
+162 passed、`check_phase1.py` 8 项 PASS。
+
+### 14.5 已知限制
+
+1. **输出相对输入音频有约 0.75 s 延迟**：扩散网络需要窗口右端 0.267 s 的未来音频，且中心 30 帧
+   在 0.5 s 内消费；这是模型结构决定的，SDK 同样需要延迟音频播放。若要严格音画同步，应由上游
+   按 750 ms 延迟音频或在渲染端对齐。
+2. **每会话一份 TensorRT 引擎**（权重 ~372 MB + 缓冲 ~100 MB）；24 GB 显存可支持约 50 路，
+   高并发应改为进程级共享引擎。
+3. **Audio2Emotion 未安装**：情绪固定为中性；`emotion_params["identity"]` 已支持切换 Claire/James/Mark。
+4. **求解器是 FISTA 近似**（非 SDK 的 BVLS），权重分布与 SDK 保持一致但逐位结果不保证相同。
+5. **未编译 C++ SDK**：本实现绕过 SDK 直接调用 TRT；若后续需要 A2E 或官方 animator，可再编译
+   `libaudio2x.so` 并在适配器内用 ctypes 调用。

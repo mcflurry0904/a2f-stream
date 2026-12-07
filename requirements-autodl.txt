@@ -7,23 +7,27 @@
 
 # TensorRT runtime. `tensorrt` must match the CUDA version of the AutoDL image
 # (SPEC targets >= 10.13). The wheel ships its own CUDA libs; the NVIDIA driver
-# comes from the image, never from pip.
-#   TODO(VERIFY_ON_CLOUD): pin the exact wheel that matches the selected image
-#   (cu124 / cu126 / cu128) and re-run scripts/check_autodl_env.py afterwards.
+# comes from the image, never from pip. Verified on AutoDL RTX 4090 D:
+#   tensorrt 10.16.1.11 (cu13) + driver 595 / CUDA 13.2.
 tensorrt>=10.13,<11
 
-# The NVIDIA Audio2Face-3D runtime is distributed through NVIDIA NGC, not PyPI,
-# so it is intentionally NOT listed here. Install it per the NGC instructions and
-# expose a thin adapter module that implements
-# `src.engine.real.RealtimeA2FBackend`:
+# CUDA runtime bindings used by src/engine/adapters/trt_engine.py to allocate
+# device buffers / copy tensors (no pycuda/torch dependency).
+cuda-python>=12.6
+
+# The NVIDIA Audio2Face-3D runtime is distributed through NVIDIA NGC and the
+# upstream SDK is C++/CMake only (no Python bindings). This repository instead
+# builds the TensorRT plan directly from the Hugging Face ONNX weights:
 #
-#   def create_backend(config: BackendConfig) -> RealtimeA2FBackend: ...
+#   huggingface-cli download nvidia/Audio2Face-3D-v3.0 --local-dir <dir>
+#   python scripts/build_a2f_trt.py --onnx <dir>/network.onnx
 #
-# then set:
-#   REAL_ENGINE_MODULE=<adapter module>
+# then points .env at the adapter:
+#   ENGINE_TYPE=real
+#   REAL_ENGINE_MODULE=src.engine.adapters.a2f_trt
 #   REAL_ENGINE_FACTORY=create_backend
-# TODO(VERIFY_ON_CLOUD): record the exact NGC container/wheel tag, the network
-# weights layout and the `.engine` cache directory used on the target host.
+#   REAL_ENGINE_MODEL_PATH=<dir>/network.onnx
+# The plan is cached as <cache>/network_fp16_sm89.engine (SM-specific).
 #
 # Playwright (pipeline 2 headless renderer) ships with requirements-base.txt;
 # run `python -m playwright install chromium` once after installing.
