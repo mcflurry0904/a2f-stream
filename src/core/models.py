@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import struct
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import quote
 
 from configs.arkit import (
@@ -72,17 +72,35 @@ class GlbInfo:
         }
 
 
-def resolve_model_path(model_id: str | None, settings: Settings) -> Path | None:
-    """Resolve a sandboxed model id to an existing ``.glb`` file."""
-    if not model_id:
-        return None
-    raw = Path(model_id.replace("\\", "/"))
+def _validate_model_id(model_id: str) -> Path:
+    """Reject anything that is not a plain relative ``.glb`` identifier.
+
+    Both POSIX and Windows semantics are checked so that ids such as
+    ``C:/windows/evil.glb`` are rejected on Linux too, where ``Path`` does not
+    recognise a drive at all.
+    """
+    normalized = model_id.replace("\\", "/")
+    windows = PureWindowsPath(normalized)
+    if windows.drive or windows.root or windows.is_absolute():
+        raise ModelPathError("model_id must be relative to a configured model root")
+    if ":" in normalized:
+        # Windows ADS / drive-relative forms like ``C:evil.glb``.
+        raise ModelPathError("model_id must not contain a drive or stream separator")
+    raw = Path(normalized)
     if raw.is_absolute() or raw.drive or raw.root:
         raise ModelPathError("model_id must be relative to a configured model root")
     if any(part in ("..", "") for part in raw.parts):
         raise ModelPathError("model_id must not contain parent traversal")
     if raw.suffix.lower() != ".glb":
         raise ModelPathError("only .glb models are supported")
+    return raw
+
+
+def resolve_model_path(model_id: str | None, settings: Settings) -> Path | None:
+    """Resolve a sandboxed model id to an existing ``.glb`` file."""
+    if not model_id:
+        return None
+    raw = _validate_model_id(model_id)
     for root in settings.model_roots:
         candidate = (root / raw).resolve()
         if not candidate.is_relative_to(root.resolve()):
